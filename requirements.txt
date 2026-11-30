@@ -1,0 +1,12 @@
+# Pega (Nanobot version) — skill dependencies.
+# Nanobot itself is pinned in the Dockerfile (nanobot-ai==0.4.2).
+# These are the runtime deps of the pega_* helper scripts in workspace/tools/.
+# ddgs is the current name of the DuckDuckGo search package
+# (duckduckgo-search is only a deprecated shim for it).
+ddgs>=9.0
+edge-tts>=7.0
+yt-dlp>=2025.1.1
+httpx>=0.28
+cryptography>=44.0
+# Telegram channel deps (also pinned in the Dockerfile):
+# python-telegram-bot[socks,webhooks]>=22.6,<23.0, socksio, python-socks

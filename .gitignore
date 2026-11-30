@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+pega_state.json
+.pega_fernet.key
+pending_config.json
+workspace/pega_state.json
+workspace/.pega_fernet.key
+workspace/pending_config.json
+workspace/downloads/
+workspace/voice/
+*.session
+.env
