@@ -18,7 +18,9 @@ Usage (run from the workspace directory):
       [--reply-to-bot] [--text -]   # message text on stdin when --text -
   python3 tools/pega_ctl.py status | memory | allow-group | ...
   python3 tools/pega_ctl.py model-add --name N --base-url U --api-key K --model-id M
+  python3 tools/pega_ctl.py model-menu --user-id <id>   # /pegamodel menu
   python3 tools/pega_ctl.py wizard-step --user-id <id> --text "..."
+  python3 tools/pega_ctl.py wizard-status --user-id <id>
 Run `python3 tools/pega_ctl.py --help` for the full list.
 """
 
@@ -120,14 +122,14 @@ def _default_state() -> dict:
         "enabled": True,
         "admins": [MAIN_ADMIN_ID],
         "allowed_groups": [],          # numeric chat ids
-        "allowed_group_names": [MAIN_GROUP_NAME],  # @usernames to resolve
+        "allowed_group_names": [MAIN_GROUP_NAME, "kralop"],  # @usernames to resolve (test group first, then the main group)
         "group_name_ids": {},          # username -> numeric id (resolved cache)
         "blacklist": {},               # user_id(str) -> {"reason": str, "ts": int}
         "unauthorized_sent": [],       # user ids that already got the one reply
         "models": {},                  # name -> {provider, base_url, model_id, key_enc}
         "active_model": None,          # preset name in nanobot config
         "gemini_key_enc": None,        # Gemini TTS key (Fernet), if set
-        "wizard": {},                  # user_id(str) -> {step, base_url, key_enc, model_id}
+        "wizard": {},                  # user_id(str) -> {kind, step, ...} flow state for menu/add/delete/edit
         "group_memory": {},            # chat_id(str) -> [{ts, user_id, username, text}]
         "group_topics": {},            # chat_id(str) -> {word: count}
         "bot": {},                     # cached getMe: {id, username}
@@ -355,10 +357,18 @@ _EN_STOP = set(
 )
 
 
-def log_group_message(state: dict, chat_id: str, user_id: int, username: str, text: str) -> None:
+def log_group_message(state: dict, chat_id: str, user_id: int, username: str, text: str,
+                      message_id: int = 0) -> None:
     mem = state.setdefault("group_memory", {}).setdefault(str(chat_id), [])
+    # Dedup: the Telegram channel pre-runs the gate AND the agent runs it
+    # again on the same turn — the same (chat, message_id) must be logged once.
+    if message_id:
+        for m in mem[-50:]:
+            if m.get("message_id") == message_id:
+                return
     mem.append(
-        {"ts": int(time.time()), "user_id": user_id, "username": username or "", "text": text[:500]}
+        {"ts": int(time.time()), "user_id": user_id, "username": username or "",
+         "text": text[:500], "message_id": message_id}
     )
     if len(mem) > MAX_GROUP_MEMORY:
         del mem[: len(mem) - MAX_GROUP_MEMORY]
@@ -429,15 +439,35 @@ def cmd_gate(args: argparse.Namespace) -> int:
     # --- Groups ------------------------------------------------------------
     if chat_type in ("group", "supergroup"):
         # Learn from every message first, even ones we will not answer.
-        log_group_message(state, chat_id, user_id, args.username or "", text)
+        log_group_message(state, chat_id, user_id, args.username or "", text, message_id)
         save_state(state)
 
         # Allowlist: numeric id, or a @username resolved via getChat.
+        # ROUND 4 (2026-12-01): the old code resolved BOTH @usernames over
+        # the network on EVERY gate call (up to 2 sequential getChat calls
+        # inside the channel's 10 s gate timeout) and never persisted the
+        # numeric ids — so on a slow network the gate timed out, the
+        # channel fell through to the agent loop, and kralop looked
+        # unlisted ("leave"). Now: the fast path uses the numeric
+        # allowlist + the cached resolutions with NO network call at all;
+        # only an unknown chat pays the getChat cost, and a successful
+        # resolution is persisted as a NUMERIC id in allowed_groups, so
+        # the next call is instant even if the name cache is lost.
         allowed = set(int(x) for x in state.get("allowed_groups", []))
-        for name in state.get("allowed_group_names", []):
-            resolved = tg_resolve_group(name, state) if os.environ.get("BOT_TOKEN") else None
-            if resolved:
-                allowed.add(int(resolved))
+        for cached_id in state.get("group_name_ids", {}).values():
+            try:
+                allowed.add(int(cached_id))
+            except (TypeError, ValueError):
+                continue
+        if int(chat_id) not in allowed:
+            for name in state.get("allowed_group_names", []):
+                resolved = tg_resolve_group(name, state) if os.environ.get("BOT_TOKEN") else None
+                if resolved:
+                    allowed.add(int(resolved))
+                    persisted = [int(x) for x in state.get("allowed_groups", [])]
+                    if int(resolved) not in persisted:
+                        state.setdefault("allowed_groups", []).append(int(resolved))
+                        save_state(state)
         if int(chat_id) not in allowed:
             return out("leave", reason="group is not in the allowlist")
 
@@ -457,6 +487,12 @@ def cmd_gate(args: argparse.Namespace) -> int:
         # Name trigger?
         if not has_name_trigger(text, bot_username) and not args.reply_to_bot:
             return out("silent", reason="no name trigger")
+        # ROUND 4 (2026-12-01): a reply to one of Pega's own messages is a
+        # direct call — answer it even with no name trigger and no request
+        # marker in the text. (Before, it fell into looks_like_request and
+        # a plain reply like "ساعت چنده؟" only got a reaction, if that.)
+        if args.reply_to_bot:
+            return out("allow", reason="reply to Pega's message")
         if not looks_like_request(text):
             reaction = pick_reaction(text, message_id)
             return out("react_only", reaction=reaction,
@@ -553,6 +589,143 @@ def _live_test_chat_completions(base_url: str, api_key: str, model_id: str) -> t
     return True, "live test OK (HTTP 200, choices present, empty content — reasoning model)"
 
 
+# ---------------------------------------------------------------------------
+# Model menu / wizard helpers (PV admin flows — see pega-admin skill)
+# ---------------------------------------------------------------------------
+
+CANCEL_WORDS = {"لغو", "لغو کن", "cancel", "انصراف"}
+RETRY_WORDS = {"retry", "دوباره", "تست", "تست دوباره", "تلاش دوباره", "try again"}
+YES_WORDS = {"بله", "آره", "اره", "تایید", "تأیید", "yes", "y", "confirm", "ok", "اوکی"}
+NO_WORDS = {"نه", "خیر", "no", "n"}
+
+_NAME_RE2 = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+
+def _is_cancel(text: str) -> bool:
+    return text.strip().lower() in CANCEL_WORDS
+
+
+def _parse_confirm(text: str) -> bool | None:
+    t = text.strip().lower()
+    if t in YES_WORDS:
+        return True
+    if t in NO_WORDS:
+        return False
+    return None
+
+
+def _parse_model_pick(text: str, models: dict) -> str | None:
+    """Pick a model by its menu number (1-based, sorted) or exact name."""
+    names = sorted(models)
+    t = text.strip()
+    if t.isdigit():
+        i = int(t) - 1
+        if 0 <= i < len(names):
+            return names[i]
+        return None
+    low = t.lower()
+    for name in names:
+        if name.lower() == low:
+            return name
+    return None
+
+
+def _parse_menu_choice(text: str, models: dict) -> tuple[str, str | None] | None:
+    """Menu reply -> (action, model_name). Actions: add/delete/edit/list/activate."""
+    t = text.strip().lower()
+    if t in ("اضافه", "اضافه کردن", "add", "add new", "new", "مدل جدید", "+"):
+        return ("add", None)
+    if t in ("لیست", "list", "نمایش", "show", "لیست مدل‌ها", "لیست مدلها"):
+        return ("list", None)
+    if t in ("حذف", "حذف کردن", "delete", "remove", "del", "حذف مدل"):
+        return ("delete", None)
+    if t in ("ویرایش", "ادیت", "edit", "تغییر", "ویرایش مدل"):
+        return ("edit", None)
+    pick = _parse_model_pick(text, models)
+    if pick:
+        return ("activate", pick)
+    return None
+
+
+def _parse_field_choice(text: str) -> str | None:
+    t = text.strip().lower()
+    if t in ("1", "اسم", "نام", "name"):
+        return "name"
+    if t in ("2", "آدرس", "آدرس پایه", "یوآرال", "url", "base url", "base_url", "لینک"):
+        return "base_url"
+    if t in ("3", "توکن", "token", "کلید", "key", "api key", "apikey"):
+        return "token"
+    if t in ("4", "مدل", "اسم مدل", "model", "model id", "model_id"):
+        return "model_id"
+    return None
+
+
+def _menu_text(state: dict) -> str:
+    models = state.get("models", {})
+    lines = ["مدل‌های پگا:"]
+    if not models:
+        lines.append("هنوز مدلی اضافه نشده.")
+    else:
+        for i, name in enumerate(sorted(models), 1):
+            m = models[name]
+            mark = " ✅ فعال" if state.get("active_model") == name else ""
+            lines.append(f"{i}. {name} — {m.get('model_id', '')}{mark}")
+    lines += [
+        "",
+        "برای فعال کردن یک مدل، روی اسمش بزن یا اسم یا شماره‌ش رو بفرست.",
+        "دکمه‌های پایین رو بزن: «اضافه» مدل جدید، «ویرایش» و «حذف» مدل‌های قبلی.",
+    ]
+    return "\n".join(lines)
+
+
+def _model_pick_list(state: dict) -> str:
+    models = state.get("models", {})
+    if not models:
+        return "هنوز مدلی اضافه نشده."
+    lines = []
+    for i, name in enumerate(sorted(models), 1):
+        m = models[name]
+        mark = " ✅ فعال" if state.get("active_model") == name else ""
+        lines.append(f"{i}. {name} — {m.get('model_id', '')}{mark}")
+    return "\n".join(lines)
+
+
+def _stage_model(state: dict, name: str) -> None:
+    """Stage providers/modelPresets (+active preset) for one model from state."""
+    m = state["models"][name]
+    fragment: dict = {
+        "providers": {name: {"apiKey": decrypt_secret(m["key_enc"]), "apiBase": m["base_url"]}},
+        "modelPresets": {
+            name: {"model": m["model_id"], "provider": name, "maxTokens": 8192, "temperature": 0.7}
+        },
+    }
+    if state.get("active_model") == name:
+        fragment["agents"] = {"defaults": {"modelPreset": name}}
+    _write_pending(fragment)
+
+
+def _remove_model_entry(state: dict, name: str) -> tuple[bool, str | None]:
+    """Delete a model from state; if it was active, fall back to another
+    model (first alphabetically) or clear the active preset. Stages the
+    removal + restart. Returns (was_active, fallback_name_or_None)."""
+    del state["models"][name]
+    was_active = state.get("active_model") == name
+    fallback = None
+    if was_active:
+        remaining = sorted(state.get("models", {}))
+        if remaining:
+            fallback = remaining[0]
+            state["active_model"] = fallback
+        else:
+            state["active_model"] = None
+    save_state(state)
+    _write_pending({"_remove_providers": [name], "_remove_presets": [name]})
+    if fallback:
+        _write_pending({"agents": {"defaults": {"modelPreset": fallback}}})
+    _schedule_restart(delay_s=10)
+    return was_active, fallback
+
+
 def cmd_model_add(args: argparse.Namespace) -> int:
     state = load_state()
     ok, detail = _live_test_chat_completions(args.base_url, args.api_key, args.model_id)
@@ -565,22 +738,12 @@ def cmd_model_add(args: argparse.Namespace) -> int:
         "model_id": args.model_id,
         "key_enc": encrypt_secret(args.api_key),
     }
+    # A newly added model becomes the active one (same as the add wizard) —
+    # otherwise the first model would sit saved but unused and the bot
+    # would still have no working model.
+    state["active_model"] = args.name
     save_state(state)
-    _write_pending(
-        {
-            "providers": {
-                args.name: {"apiKey": args.api_key, "apiBase": args.base_url.rstrip("/")}
-            },
-            "modelPresets": {
-                args.name: {
-                    "model": args.model_id,
-                    "provider": args.name,
-                    "maxTokens": 8192,
-                    "temperature": 0.7,
-                }
-            },
-        }
-    )
+    _stage_model(state, args.name)
     _schedule_restart(delay_s=10)
     print(json.dumps(
         {"ok": True, "model": args.name, "detail": detail,
@@ -655,16 +818,172 @@ def cmd_model_remove(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "error": f"unknown model {args.name!r}"},
                          ensure_ascii=False))
         return 1
-    del state["models"][args.name]
-    if state.get("active_model") == args.name:
-        state["active_model"] = None
+    was_active, fallback = _remove_model_entry(state, args.name)
+    note = "staged; gateway restarts in ~10s to apply it"
+    if was_active:
+        note += (
+            f" (was active; fell back to {fallback!r})" if fallback
+            else " (was active; no models left, active cleared)"
+        )
+    print(json.dumps({"ok": True, "removed": args.name, "was_active": was_active,
+                      "fallback": fallback, "note": note},
+                     ensure_ascii=False))
+    return 0
+
+
+def cmd_model_edit(args: argparse.Namespace) -> int:
+    """Direct (non-conversational) model edit for the /pegamodel command.
+    Renames need no test; base_url / token / model_id changes are live-tested
+    before saving and the old value is kept on failure."""
+    state = load_state()
+    entry = state.get("models", {}).get(args.name)
+    if not entry:
+        print(json.dumps({"ok": False, "error": f"unknown model {args.name!r}"},
+                         ensure_ascii=False))
+        return 1
+    field = args.field
+    value = (args.value or "").strip()
+    if field == "name":
+        new = value.lower()
+        if not _NAME_RE2.fullmatch(new):
+            print(json.dumps({"ok": False, "error": "invalid name — only a-z, 0-9, - and _"},
+                             ensure_ascii=False))
+            return 1
+        if new == args.name:
+            print(json.dumps({"ok": False, "error": "new name is the same as the current one"},
+                             ensure_ascii=False))
+            return 1
+        if new in state.get("models", {}):
+            print(json.dumps({"ok": False, "error": f"a model named {new!r} already exists"},
+                             ensure_ascii=False))
+            return 1
+        state["models"][new] = state["models"].pop(args.name)
+        if state.get("active_model") == args.name:
+            state["active_model"] = new
+        save_state(state)
+        _write_pending({"_remove_providers": [args.name], "_remove_presets": [args.name]})
+        _stage_model(state, new)
+        _schedule_restart(delay_s=10)
+        print(json.dumps({"ok": True, "renamed": [args.name, new],
+                          "note": "staged; gateway restarts in ~10s to apply it"},
+                         ensure_ascii=False))
+        return 0
+    if field == "base_url" and not re.match(r"^https?://", value):
+        print(json.dumps({"ok": False, "error": "base URL must start with http:// or https://"},
+                         ensure_ascii=False))
+        return 1
+    base_url = value if field == "base_url" else entry["base_url"]
+    api_key = value if field == "token" else decrypt_secret(entry["key_enc"])
+    model_id = value if field == "model_id" else entry["model_id"]
+    ok, detail = _live_test_chat_completions(base_url, api_key, model_id)
+    if not ok:
+        print(json.dumps({"ok": False, "error": f"live test failed, old value kept: {detail}"},
+                         ensure_ascii=False))
+        return 1
+    if field == "base_url":
+        entry["base_url"] = value.rstrip("/")
+    elif field == "token":
+        entry["key_enc"] = encrypt_secret(value)
+    else:
+        entry["model_id"] = value
     save_state(state)
-    # Removal is applied by sync-config on the next gateway start; also stage
-    # an explicit removal marker for the watcher.
-    _write_pending({"_remove_providers": [args.name], "_remove_presets": [args.name]})
+    _stage_model(state, args.name)
     _schedule_restart(delay_s=10)
-    print(json.dumps({"ok": True, "removed": args.name,
+    print(json.dumps({"ok": True, "model": args.name, "field": field, "detail": detail,
                       "note": "staged; gateway restarts in ~10s to apply it"},
+                     ensure_ascii=False))
+    return 0
+
+
+_GROUP_REF_RE = re.compile(r"^(?:https?://)?(?:www\.)?t\.me/([A-Za-z0-9_]{5,})/?$")
+
+
+def _parse_group_ref(ref: str) -> tuple[str, str | int]:
+    """Parse a group reference from chat: t.me link, @username, bare username,
+    or numeric chat id. Returns ("id", int) or ("username", str)."""
+    t = (ref or "").strip()
+    if re.fullmatch(r"-?\d+", t):
+        return ("id", int(t))
+    m = _GROUP_REF_RE.match(t)
+    if m:
+        return ("username", m.group(1))
+    if t.startswith("@") and re.fullmatch(r"@[A-Za-z0-9_]{5,}", t):
+        return ("username", t[1:])
+    if re.fullmatch(r"[A-Za-z0-9_]{5,}", t):
+        return ("username", t)
+    raise ValueError(f"not a group link, @username, or numeric id: {ref!r}")
+
+
+def cmd_allow_group_link(args: argparse.Namespace) -> int:
+    """Allow a group by chatting: the admin sends a t.me link, @username, or
+    numeric id in PV. Usernames are stored (the gate resolves them) and
+    resolved to a numeric id right away when the Bot API is reachable."""
+    state = load_state()
+    try:
+        kind, value = _parse_group_ref(args.link)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+    resolved = None
+    if kind == "id":
+        groups = state.setdefault("allowed_groups", [])
+        if value not in groups:
+            groups.append(value)
+        resolved = value
+    else:
+        names = state.setdefault("allowed_group_names", [])
+        if value not in names:
+            names.append(value)
+        resolved = tg_resolve_group(value, state) if os.environ.get("BOT_TOKEN") else None
+        if resolved:
+            groups = state.setdefault("allowed_groups", [])
+            if resolved not in groups:
+                groups.append(resolved)
+    save_state(state)
+    print(json.dumps({"ok": True, "ref": args.link, "kind": kind,
+                      "resolved_chat_id": resolved,
+                      "allowed_groups": state.get("allowed_groups", []),
+                      "allowed_group_names": state.get("allowed_group_names", [])},
+                     ensure_ascii=False))
+    return 0
+
+
+def cmd_unallow_group_link(args: argparse.Namespace) -> int:
+    """Remove a group from the allowlist by chatting (link, @username, or id)."""
+    state = load_state()
+    try:
+        kind, value = _parse_group_ref(args.link)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+    removed_id = None
+    if kind == "id":
+        groups = state.setdefault("allowed_groups", [])
+        if value in groups:
+            groups.remove(value)
+            removed_id = value
+    else:
+        names = state.setdefault("allowed_group_names", [])
+        if value in names:
+            names.remove(value)
+        cached = state.get("group_name_ids", {}).pop(value, None)
+        if cached:
+            groups = state.setdefault("allowed_groups", [])
+            if int(cached) in groups:
+                groups.remove(int(cached))
+                removed_id = int(cached)
+        elif os.environ.get("BOT_TOKEN"):
+            resolved = tg_resolve_group(value, state)
+            if resolved:
+                groups = state.setdefault("allowed_groups", [])
+                if resolved in groups:
+                    groups.remove(resolved)
+                    removed_id = resolved
+    save_state(state)
+    print(json.dumps({"ok": True, "ref": args.link, "kind": kind,
+                      "removed_chat_id": removed_id,
+                      "allowed_groups": state.get("allowed_groups", []),
+                      "allowed_group_names": state.get("allowed_group_names", [])},
                      ensure_ascii=False))
     return 0
 
@@ -694,92 +1013,465 @@ def cmd_gemini_key_set(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_wizard_step(args: argparse.Namespace) -> int:
-    """One step of the in-PV API wizard. The agent drives this conversation;
-    the key is encrypted the moment it arrives and the admin's key message
-    should be deleted right after (pega_ctl.py delete-message)."""
-    state = load_state()
-    uid = str(args.user_id)
-    wiz = state.setdefault("wizard", {}).setdefault(uid, {"step": 1})
-    text = (args.text or "").strip()
+def _wizard_out(**kw) -> dict:
+    """Build one wizard JSON result. It is NOT printed here — the caller
+    (cmd_wizard_step / cmd_model_menu) prints it via _wizard_emit, which
+    attaches the inline-keyboard buttons for the reply."""
+    return dict(kw)
 
-    if wiz["step"] == 1:
+
+# -- Inline-keyboard buttons for the model menu / wizard -------------------
+# The Telegram channel renders these as real InlineKeyboard buttons
+# (config: channels.telegram.inlineKeyboards). The admin taps instead of
+# typing — that is the whole point of round 3: the old slash-typed flow
+# answered "فرمت درست نیست" and the wizard never started.
+
+MENU_BUTTONS = [["اضافه", "لیست"], ["ویرایش", "حذف"], ["لغو"]]
+CANCEL_BUTTONS = [["لغو"]]
+CONFIRM_BUTTONS = [["بله"], ["لغو"]]
+RETRY_BUTTONS = [["تست دوباره"], ["لغو"]]
+FIELD_BUTTONS = [["اسم", "آدرس پایه"], ["توکن", "اسم مدل"], ["لغو"]]
+
+
+def _model_buttons(state: dict) -> list[list[str]]:
+    """One button per model (tap to pick it), plus لغو."""
+    rows = [[name] for name in sorted(state.get("models", {}))]
+    rows.append(["لغو"])
+    return rows
+
+
+def _menu_buttons(state: dict) -> list[list[str]]:
+    """Menu buttons: tap a model name to activate it, or an action."""
+    rows = [[name] for name in sorted(state.get("models", {}))]
+    rows.extend([row[:] for row in MENU_BUTTONS])
+    return rows
+
+
+def _wizard_buttons(state: dict, uid: str, result: dict) -> list[list[str]]:
+    """Buttons for one wizard-step reply, from the flow state after the
+    step ran. Terminal replies (done/cancelled) go back to the menu."""
+    if result.get("done") or result.get("cancelled"):
+        return [row[:] for row in MENU_BUTTONS]
+    wiz = state.get("wizard", {}).get(uid) or {}
+    kind = wiz.get("kind")
+    step = wiz.get("step", 0)
+    if kind == "menu":
+        return _menu_buttons(state)
+    if kind == "add":
+        if step == 5:
+            return RETRY_BUTTONS if not result.get("run_test") else CANCEL_BUTTONS
+        return CANCEL_BUTTONS
+    if kind == "delete":
+        if step == 1:
+            return _model_buttons(state)
+        return CONFIRM_BUTTONS
+    if kind == "edit":
+        if step == 1:
+            return _model_buttons(state)
+        if step == 2:
+            return [row[:] for row in FIELD_BUTTONS]
+        if step == 4:
+            return RETRY_BUTTONS if not result.get("run_test") else CANCEL_BUTTONS
+        return CANCEL_BUTTONS
+    return [row[:] for row in MENU_BUTTONS]
+
+
+def _wizard_emit(result: dict, state: dict, uid: str) -> int:
+    """Attach buttons to one wizard result and print it as JSON."""
+    result.setdefault("buttons", _wizard_buttons(state, uid, result))
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _wizard_cancel(state: dict, uid: str) -> dict:
+    state.get("wizard", {}).pop(uid, None)
+    save_state(state)
+    return _wizard_out(ok=True, done=True, cancelled=True, reply="لغو شد.")
+
+
+def _wizard_add_prompt(step: int) -> str:
+    prompts = {
+        1: "قدم ۱ از ۴ — یه اسم برای مدل انتخاب کن (فقط حروف انگلیسی کوچیک، عدد، - و _؛ مثلاً mercury).",
+        2: "قدم ۲ از ۴ — آدرس پایه API رو بفرست (مثلاً https://api.inceptionlabs.ai/v1).",
+        3: "قدم ۳ از ۴ — توکن (API key) رو بفرست. پیامت رو بلافاصله بعد از خوندن پاک می‌کنم.",
+        4: "قدم ۴ از ۴ — اسم مدل رو بفرست (مثلاً mercury-3).",
+    }
+    return prompts[step]
+
+
+def _wizard_menu(state: dict, uid: str, wiz: dict, text: str) -> dict:
+    models = state.get("models", {})
+    if not text:
+        return _wizard_out(ok=True, done=False, step=0, reply=_menu_text(state))
+    choice = _parse_menu_choice(text, models)
+    if choice is None:
+        return _wizard_out(ok=True, done=False, step=0,
+                           reply="نفهمیدم — از منو انتخاب کن:\n" + _menu_text(state))
+    action, name = choice
+    if action == "activate":
+        state["active_model"] = name
+        save_state(state)
+        _write_pending({"agents": {"defaults": {"modelPreset": name}}})
+        _schedule_restart(delay_s=10)
+        state["wizard"].pop(uid, None)
+        save_state(state)
+        return _wizard_out(ok=True, done=True, model=name,
+                           reply=f"مدل «{name}» فعال شد. گیت‌وی ~۱۰ ثانیه دیگه ری‌استارت می‌شه، یه لحظه صبر کن.")
+    if action == "list":
+        return _wizard_out(ok=True, done=False, step=0, reply=_menu_text(state))
+    if action == "add":
+        state["wizard"][uid] = {"kind": "add", "step": 1}
+        save_state(state)
+        return _wizard_out(ok=True, done=False, step=1, reply=_wizard_add_prompt(1))
+    if not models:
+        return _wizard_out(ok=True, done=False, step=0,
+                           reply="هنوز مدلی نیست که حذف یا ویرایش بشه — اول با «اضافه» یه مدل اضافه کن.\n"
+                           + _menu_text(state))
+    kind = "delete" if action == "delete" else "edit"
+    state["wizard"][uid] = {"kind": kind, "step": 1}
+    save_state(state)
+    verb = "حذف" if kind == "delete" else "ویرایش"
+    return _wizard_out(ok=True, done=False, step=1,
+                       reply=f"کدوم مدل رو {verb} کنم؟ اسم یا شماره‌ش رو بفرست:\n"
+                       + _model_pick_list(state))
+
+
+def _wizard_add(state: dict, uid: str, wiz: dict, text: str) -> dict:
+    step = wiz["step"]
+    if step == 1:
         if not text:
-            print(json.dumps({"ok": True, "done": False, "step": 1,
-                              "reply": "Step 1 of 4 — send me the API base URL (e.g. https://api.inceptionlabs.ai/v1)."},
-                             ensure_ascii=False))
-            return 0
-        if not re.match(r"^https?://", text):
-            print(json.dumps({"ok": True, "done": False, "step": 1,
-                              "reply": "That doesn't look like a URL. Send the base URL starting with https://"},
-                             ensure_ascii=False))
-            return 0
-        wiz["base_url"] = text.rstrip("/")
+            return _wizard_out(ok=True, done=False, step=1, reply=_wizard_add_prompt(1))
+        name = text.strip().lower()
+        if not _NAME_RE2.fullmatch(name):
+            return _wizard_out(ok=True, done=False, step=1,
+                               reply="اسم معتبر نیست — فقط حروف انگلیسی کوچیک، عدد، - و _ مجازه. یه اسم دیگه بفرست.")
+        if name in state.get("models", {}):
+            return _wizard_out(ok=True, done=False, step=1,
+                               reply=f"مدلی با اسم «{name}» از قبل هست — یه اسم دیگه بفرست، یا اول مدل قبلی رو حذف کن.")
+        wiz["name"] = name
         wiz["step"] = 2
         save_state(state)
-        print(json.dumps({"ok": True, "done": False, "step": 2,
-                          "reply": "Step 2 of 4 — now send the API key. (I'll delete your message right after reading it.)"},
-                         ensure_ascii=False))
-        return 0
-    if wiz["step"] == 2:
+        return _wizard_out(ok=True, done=False, step=2, reply=_wizard_add_prompt(2))
+    if step == 2:
         if not text:
-            print(json.dumps({"ok": True, "done": False, "step": 2,
-                              "reply": "Step 2 of 4 — send the API key."}, ensure_ascii=False))
-            return 0
-        wiz["key_enc"] = encrypt_secret(text)
+            return _wizard_out(ok=True, done=False, step=2, reply=_wizard_add_prompt(2))
+        if not re.match(r"^https?://", text):
+            return _wizard_out(ok=True, done=False, step=2,
+                               reply="این شبیه آدرس نیست — آدرس پایه رو با https:// بفرست.")
+        wiz["base_url"] = text.rstrip("/")
         wiz["step"] = 3
         save_state(state)
-        print(json.dumps({"ok": True, "done": False, "step": 3,
-                          "reply": "Step 3 of 4 — now send the model name (e.g. mercury-3).",
-                          "delete_key_message": True}, ensure_ascii=False))
-        return 0
-    if wiz["step"] == 3:
+        return _wizard_out(ok=True, done=False, step=3, reply=_wizard_add_prompt(3))
+    if step == 3:
         if not text:
-            print(json.dumps({"ok": True, "done": False, "step": 3,
-                              "reply": "Step 3 of 4 — send the model name."}, ensure_ascii=False))
-            return 0
-        wiz["model_id"] = text.strip()
+            return _wizard_out(ok=True, done=False, step=3, reply=_wizard_add_prompt(3))
+        wiz["key_enc"] = encrypt_secret(text)
         wiz["step"] = 4
         save_state(state)
-        print(json.dumps({"ok": True, "done": False, "step": 4,
-                          "reply": "Step 4 of 4 — testing the API now, one moment…",
-                          "run_test": True}, ensure_ascii=False))
-        return 0
-    # step 4: live test + save under the provider name derived from the URL host.
-    base_url = wiz.get("base_url", "")
-    api_key = decrypt_secret(wiz["key_enc"])
-    model_id = wiz.get("model_id", "")
-    host = re.sub(r"^https?://", "", base_url).split("/")[0].split(".")[0]
-    name = re.sub(r"[^a-z0-9_-]", "", host.lower()) or "custom"
-    ok, detail = _live_test_chat_completions(base_url, api_key, model_id)
-    if not ok:
-        wiz["step"] = 1
+        return _wizard_out(ok=True, done=False, step=4, reply=_wizard_add_prompt(4),
+                           delete_key_message=True)
+    if step == 4:
+        if not text:
+            return _wizard_out(ok=True, done=False, step=4, reply=_wizard_add_prompt(4))
+        wiz["model_id"] = text.strip()
+        wiz["step"] = 5
+        wiz["test_pending"] = True
         save_state(state)
-        print(json.dumps({"ok": True, "done": False, "step": 1,
-                          "reply": f"Live test failed: {detail}\nLet's start over — send the base URL again."},
-                         ensure_ascii=False))
-        return 0
+        return _wizard_out(ok=True, done=False, step=5,
+                           reply="دارم ارتباط رو تست می‌کنم، یه لحظه…", run_test=True)
+    # step 5: live test
+    return _wizard_add_test(state, uid, wiz, text)
+
+
+def _wizard_add_test(state: dict, uid: str, wiz: dict, text: str) -> dict:
+    if not wiz.get("test_pending"):
+        # Retry state: "retry" re-tests; any other text is a new model id.
+        t = (text or "").strip()
+        if not t:
+            return _wizard_out(ok=True, done=False, step=5,
+                               reply="برای تست دوباره «retry» بفرست، برای تست با یه اسم مدل دیگه همون اسم رو بفرست، یا «لغو» برای انصراف.")
+        if t.lower() in RETRY_WORDS:
+            wiz["test_pending"] = True
+            save_state(state)
+            return _wizard_out(ok=True, done=False, step=5,
+                               reply="دارم دوباره تست می‌کنم، یه لحظه…", run_test=True)
+        wiz["model_id"] = t
+        wiz["test_pending"] = True
+        save_state(state)
+        return _wizard_out(ok=True, done=False, step=5,
+                           reply="دارم با اسم مدل جدید تست می‌کنم، یه لحظه…", run_test=True)
+    wiz["test_pending"] = False
+    ok, detail = _live_test_chat_completions(
+        wiz["base_url"], decrypt_secret(wiz["key_enc"]), wiz["model_id"])
+    if not ok:
+        save_state(state)
+        return _wizard_out(ok=True, done=False, step=5,
+                           reply=f"تست وصل نشد: {detail}\nبرای تست دوباره «retry» بفرست، برای تست با یه اسم مدل دیگه همون اسم رو بفرست، یا «لغو» برای انصراف.")
+    name = wiz["name"]
     state.setdefault("models", {})[name] = {
-        "provider": name, "base_url": base_url, "model_id": model_id,
+        "provider": name, "base_url": wiz["base_url"], "model_id": wiz["model_id"],
         "key_enc": wiz["key_enc"],
     }
     state["active_model"] = name
     del state["wizard"][uid]
     save_state(state)
-    _write_pending(
-        {
-            "providers": {name: {"apiKey": api_key, "apiBase": base_url}},
-            "modelPresets": {
-                name: {"model": model_id, "provider": name, "maxTokens": 8192, "temperature": 0.7}
-            },
-            "agents": {"defaults": {"modelPreset": name}},
-        }
-    )
+    _stage_model(state, name)
     _schedule_restart(delay_s=10)
-    print(json.dumps({"ok": True, "done": True, "model": name, "detail": detail,
-                      "reply": f"Done — model {model_id!r} is live as preset {name!r} and now active. The gateway restarts in ~10s to apply it."},
-                     ensure_ascii=False))
+    return _wizard_out(ok=True, done=True, model=name, detail=detail,
+                       reply=f"وصل شد — مدل «{wiz['model_id']}» با اسم «{name}» ذخیره و فعال شد. گیت‌وی ~۱۰ ثانیه دیگه ری‌استارت می‌شه، یه لحظه صبر کن.")
+
+
+def _wizard_delete(state: dict, uid: str, wiz: dict, text: str) -> dict:
+    if wiz["step"] == 1:
+        if not text:
+            return _wizard_out(ok=True, done=False, step=1,
+                               reply="کدوم مدل رو حذف کنم؟ اسم یا شماره‌ش رو بفرست:\n"
+                               + _model_pick_list(state))
+        pick = _parse_model_pick(text, state.get("models", {}))
+        if not pick:
+            return _wizard_out(ok=True, done=False, step=1,
+                               reply="این مدل رو پیدا نکردم — اسم یا شماره‌ش رو از لیست بفرست:\n"
+                               + _model_pick_list(state))
+        wiz["model"] = pick
+        wiz["step"] = 2
+        save_state(state)
+        m = state["models"][pick]
+        return _wizard_out(ok=True, done=False, step=2,
+                           reply=f"مدل «{pick}» ({m.get('model_id', '')}) حذف بشه؟ برگشت‌ناپذیره. برای تایید «بله» و برای لغو «لغو» رو بفرست.")
+    # step 2: confirm
+    conf = _parse_confirm(text) if text else None
+    if conf is None:
+        return _wizard_out(ok=True, done=False, step=2,
+                           reply="برای تایید «بله» و برای لغو «لغو» رو بفرست.")
+    if not conf:
+        state["wizard"].pop(uid, None)
+        save_state(state)
+        return _wizard_out(ok=True, done=True, cancelled=True, reply="حذف لغو شد.")
+    name = wiz["model"]
+    was_active, fallback = _remove_model_entry(state, name)
+    state["wizard"].pop(uid, None)
+    save_state(state)
+    msg = f"مدل «{name}» حذف شد."
+    if was_active:
+        if fallback:
+            msg += f" مدل فعال بود؛ «{fallback}» فعال شد."
+        else:
+            msg += " مدل فعال بود و مدل دیگه‌ای نموند؛ الان هیچ مدل فعالی نیست."
+    msg += " گیت‌وی ~۱۰ ثانیه دیگه ری‌استارت می‌شه، یه لحظه صبر کن."
+    return _wizard_out(ok=True, done=True, removed=name, was_active=was_active,
+                       fallback=fallback, reply=msg)
+
+
+_EDIT_FIELD_PROMPTS = {
+    "name": "اسم جدید رو بفرست (فقط حروف انگلیسی کوچیک، عدد، - و _).",
+    "base_url": "آدرس پایه جدید رو بفرست (مثلاً https://api.example.com/v1).",
+    "token": "توکن جدید رو بفرست. پیامت رو بلافاصله بعد از خوندن پاک می‌کنم.",
+    "model_id": "اسم مدل جدید رو بفرست (مثلاً mercury-3).",
+}
+
+_EDIT_FIELD_FA = {"name": "اسم", "base_url": "آدرس پایه", "token": "توکن", "model_id": "اسم مدل"}
+
+
+def _wizard_edit(state: dict, uid: str, wiz: dict, text: str) -> dict:
+    if wiz["step"] == 1:
+        if not text:
+            return _wizard_out(ok=True, done=False, step=1,
+                               reply="کدوم مدل رو ویرایش کنم؟ اسم یا شماره‌ش رو بفرست:\n"
+                               + _model_pick_list(state))
+        pick = _parse_model_pick(text, state.get("models", {}))
+        if not pick:
+            return _wizard_out(ok=True, done=False, step=1,
+                               reply="این مدل رو پیدا نکردم — اسم یا شماره‌ش رو از لیست بفرست:\n"
+                               + _model_pick_list(state))
+        wiz["model"] = pick
+        wiz["step"] = 2
+        save_state(state)
+        return _wizard_out(ok=True, done=False, step=2,
+                           reply="چی رو می‌خوای عوض کنی؟\n۱) اسم\n۲) آدرس پایه\n۳) توکن\n۴) اسم مدل\nشماره یا اسمش رو بفرست.")
+    if wiz["step"] == 2:
+        field = _parse_field_choice(text) if text else None
+        if not field:
+            return _wizard_out(ok=True, done=False, step=2,
+                               reply="نفهمیدم — شماره یا اسم فیلد رو بفرست: ۱) اسم ۲) آدرس پایه ۳) توکن ۴) اسم مدل.")
+        wiz["field"] = field
+        wiz["step"] = 3
+        save_state(state)
+        return _wizard_out(ok=True, done=False, step=3, reply=_EDIT_FIELD_PROMPTS[field])
+    if wiz["step"] == 3:
+        return _wizard_edit_value(state, uid, wiz, text)
+    # step 4: live test for base_url / token / model_id edits
+    return _wizard_edit_test(state, uid, wiz, text)
+
+
+def _wizard_edit_value(state: dict, uid: str, wiz: dict, text: str) -> dict:
+    field = wiz["field"]
+    if not text:
+        return _wizard_out(ok=True, done=False, step=3, reply=_EDIT_FIELD_PROMPTS[field])
+    if field == "name":
+        new = text.strip().lower()
+        if not _NAME_RE2.fullmatch(new):
+            return _wizard_out(ok=True, done=False, step=3,
+                               reply="اسم معتبر نیست — فقط حروف انگلیسی کوچیک، عدد، - و _ مجازه. یه اسم دیگه بفرست.")
+        old = wiz["model"]
+        if new == old:
+            return _wizard_out(ok=True, done=False, step=3,
+                               reply="این اسم همون اسم فعلیه — یه اسم دیگه بفرست.")
+        if new in state.get("models", {}):
+            return _wizard_out(ok=True, done=False, step=3,
+                               reply=f"مدلی با اسم «{new}» از قبل هست — یه اسم دیگه بفرست.")
+        entry = state["models"].pop(old)
+        state["models"][new] = entry
+        if state.get("active_model") == old:
+            state["active_model"] = new
+        save_state(state)
+        _write_pending({"_remove_providers": [old], "_remove_presets": [old]})
+        _stage_model(state, new)
+        _schedule_restart(delay_s=10)
+        state["wizard"].pop(uid, None)
+        save_state(state)
+        return _wizard_out(ok=True, done=True, renamed=[old, new],
+                           reply=f"اسم مدل از «{old}» به «{new}» عوض شد. گیت‌وی ~۱۰ ثانیه دیگه ری‌استارت می‌شه، یه لحظه صبر کن.")
+    if field == "base_url":
+        if not re.match(r"^https?://", text):
+            return _wizard_out(ok=True, done=False, step=3,
+                               reply="این شبیه آدرس نیست — آدرس پایه رو با https:// بفرست.")
+        wiz["new_value"] = text.rstrip("/")
+    elif field == "token":
+        wiz["new_key_enc"] = encrypt_secret(text)
+        wiz["step"] = 4
+        wiz["test_pending"] = True
+        save_state(state)
+        return _wizard_out(ok=True, done=False, step=4,
+                           reply="دارم با توکن جدید تست می‌کنم، یه لحظه…",
+                           run_test=True, delete_key_message=True)
+    else:  # model_id
+        wiz["new_value"] = text.strip()
+    wiz["step"] = 4
+    wiz["test_pending"] = True
+    save_state(state)
+    return _wizard_out(ok=True, done=False, step=4,
+                       reply="دارم تست می‌کنم، یه لحظه…", run_test=True)
+
+
+def _wizard_edit_test(state: dict, uid: str, wiz: dict, text: str) -> dict:
+    field = wiz["field"]
+    name = wiz["model"]
+    entry = state["models"][name]
+    if not wiz.get("test_pending"):
+        # Retry state: "retry" re-tests; any other text is a new value.
+        t = (text or "").strip()
+        if not t:
+            return _wizard_out(ok=True, done=False, step=4,
+                               reply="برای تست دوباره «retry» بفرست، برای تست با یه مقدار جدید همون مقدار رو بفرست، یا «لغو» برای انصراف.")
+        if t.lower() in RETRY_WORDS:
+            wiz["test_pending"] = True
+            save_state(state)
+            return _wizard_out(ok=True, done=False, step=4,
+                               reply="دارم دوباره تست می‌کنم، یه لحظه…", run_test=True)
+        if field == "base_url":
+            if not re.match(r"^https?://", t):
+                return _wizard_out(ok=True, done=False, step=4,
+                                   reply="این شبیه آدرس نیست — آدرس پایه رو با https:// بفرست.")
+            wiz["new_value"] = t.rstrip("/")
+        elif field == "token":
+            wiz["new_key_enc"] = encrypt_secret(t)
+        else:
+            wiz["new_value"] = t
+        wiz["test_pending"] = True
+        save_state(state)
+        out = {"ok": True, "done": False, "step": 4,
+               "reply": "دارم با مقدار جدید تست می‌کنم، یه لحظه…", "run_test": True}
+        if field == "token":
+            out["delete_key_message"] = True
+        return _wizard_out(**out)
+    wiz["test_pending"] = False
+    base_url = wiz["new_value"] if field == "base_url" else entry["base_url"]
+    api_key = (decrypt_secret(wiz["new_key_enc"]) if field == "token"
+               else decrypt_secret(entry["key_enc"]))
+    model_id = wiz["new_value"] if field == "model_id" else entry["model_id"]
+    ok, detail = _live_test_chat_completions(base_url, api_key, model_id)
+    if not ok:
+        save_state(state)
+        return _wizard_out(ok=True, done=False, step=4,
+                           reply=f"تست وصل نشد، مقدار قبلی سر جاش موند: {detail}\nبرای تست دوباره «retry» بفرست، برای تست با یه مقدار جدید همون مقدار رو بفرست، یا «لغو» برای انصراف.")
+    if field == "base_url":
+        entry["base_url"] = wiz["new_value"]
+    elif field == "token":
+        entry["key_enc"] = wiz["new_key_enc"]
+    else:
+        entry["model_id"] = wiz["new_value"]
+    save_state(state)
+    _stage_model(state, name)
+    _schedule_restart(delay_s=10)
+    state["wizard"].pop(uid, None)
+    save_state(state)
+    return _wizard_out(ok=True, done=True, model=name, detail=detail,
+                       reply=f"انجام شد — {_EDIT_FIELD_FA[field]} مدل «{name}» عوض شد و تست وصل شد. گیت‌وی ~۱۰ ثانیه دیگه ری‌استارت می‌شه، یه لحظه صبر کن.")
+
+
+def cmd_model_menu(args: argparse.Namespace) -> int:
+    """Show the model menu (/pegamodel). If an add/delete/edit flow is
+    already in progress for this admin, do NOT clobber it — report it.
+    The reply carries the inline-keyboard buttons (see _wizard_emit)."""
+    state = load_state()
+    uid = str(args.user_id)
+    wiz = state.get("wizard", {}).get(uid)
+    if wiz and wiz.get("kind") in ("add", "delete", "edit"):
+        return _wizard_emit(_wizard_out(ok=True, already_active=True, kind=wiz["kind"],
+                                        step=wiz.get("step", 1),
+                                        reply="یه جریان مدیریت مدل در حال انجامه — اول تمومش کن یا «لغو» بفرست تا از اول شروع کنیم."),
+                            state, uid)
+    state.setdefault("wizard", {})[uid] = {"kind": "menu", "step": 0}
+    save_state(state)
+    return _wizard_emit(_wizard_out(ok=True, reply=_menu_text(state)), state, uid)
+
+
+def cmd_wizard_status(args: argparse.Namespace) -> int:
+    """Report whether a model flow is active for this admin (menu/add/delete/edit)."""
+    state = load_state()
+    wiz = state.get("wizard", {}).get(str(args.user_id))
+    if not wiz:
+        print(json.dumps({"ok": True, "active": False}, ensure_ascii=False))
+    else:
+        print(json.dumps({"ok": True, "active": True, "kind": wiz.get("kind"),
+                          "step": wiz.get("step")}, ensure_ascii=False))
     return 0
+
+
+def cmd_wizard_step(args: argparse.Namespace) -> int:
+    """One step of the in-PV model flows. The Telegram channel drives this
+    conversation (button taps and typed answers both land here); keys are
+    encrypted the moment they arrive and the admin's key message should be
+    deleted right after (pega_ctl.py delete-message).
+    Entry: model-menu shows the menu; wizard-step continues whatever flow
+    is active (menu / add / delete / edit). With no flow active it starts
+    the add wizard at step 1 (name). Cancel any time with لغو / cancel.
+    Every reply carries the inline-keyboard buttons for the next step
+    (see _wizard_emit) — the admin taps instead of typing commands."""
+    state = load_state()
+    uid = str(args.user_id)
+    text = (args.text or "").strip()
+    wiz = state.setdefault("wizard", {}).get(uid)
+    if wiz is None or "kind" not in wiz:
+        # Fresh start (or a stale pre-menu wizard) — begin the add wizard.
+        wiz = state["wizard"][uid] = {"kind": "add", "step": 1}
+    if _is_cancel(text):
+        return _wizard_emit(_wizard_cancel(state, uid), state, uid)
+    kind = wiz.get("kind", "add")
+    if kind == "menu":
+        result = _wizard_menu(state, uid, wiz, text)
+    elif kind == "add":
+        result = _wizard_add(state, uid, wiz, text)
+    elif kind == "delete":
+        result = _wizard_delete(state, uid, wiz, text)
+    elif kind == "edit":
+        result = _wizard_edit(state, uid, wiz, text)
+    else:
+        # Unknown kind — reset to the add wizard.
+        state["wizard"][uid] = {"kind": "add", "step": 1}
+        save_state(state)
+        result = _wizard_out(ok=True, done=False, step=1, reply=_wizard_add_prompt(1))
+    return _wizard_emit(result, state, uid)
 
 
 def _schedule_restart(delay_s: int = 10) -> None:
@@ -1062,14 +1754,36 @@ def build_parser() -> argparse.ArgumentParser:
     mr.add_argument("--name", required=True)
     mr.set_defaults(func=cmd_model_remove)
 
+    me = sub.add_parser("model-edit", help="edit one field of a model (live-tested first, except rename)")
+    me.add_argument("--name", required=True)
+    me.add_argument("--field", required=True, choices=["name", "base_url", "token", "model_id"])
+    me.add_argument("--value", required=True)
+    me.set_defaults(func=cmd_model_edit)
+
+    agl = sub.add_parser("allow-group-link", help="allow a group by t.me link, @username, or numeric id")
+    agl.add_argument("--link", required=True)
+    agl.set_defaults(func=cmd_allow_group_link)
+
+    ugl = sub.add_parser("unallow-group-link", help="remove a group from the allowlist by link, @username, or id")
+    ugl.add_argument("--link", required=True)
+    ugl.set_defaults(func=cmd_unallow_group_link)
+
     gk = sub.add_parser("gemini-key-set", help="store the Gemini key used for TTS")
     gk.add_argument("--api-key", required=True)
     gk.set_defaults(func=cmd_gemini_key_set)
 
-    w = sub.add_parser("wizard-step", help="one step of the in-PV API wizard")
+    w = sub.add_parser("wizard-step", help="one step of the in-PV model flows (menu/add/delete/edit)")
     w.add_argument("--user-id", required=True)
     w.add_argument("--text", default="")
     w.set_defaults(func=cmd_wizard_step)
+
+    mm = sub.add_parser("model-menu", help="show the /pegamodel menu (list + add/delete/edit)")
+    mm.add_argument("--user-id", required=True)
+    mm.set_defaults(func=cmd_model_menu)
+
+    ws = sub.add_parser("wizard-status", help="report the active model flow for an admin")
+    ws.add_argument("--user-id", required=True)
+    ws.set_defaults(func=cmd_wizard_status)
 
     sc = sub.add_parser("sync-config", help="merge the state model registry into config.json")
     sc.set_defaults(func=cmd_sync_config)
