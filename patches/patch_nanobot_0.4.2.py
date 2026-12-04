@@ -27,10 +27,13 @@ So the patch does four things, all in nanobot's own mechanisms:
    the gate itself as defense in depth.
 3. Scrubs the word "nanobot" from every message the bot can send
    (/start, /help, the no-model error, /status, help header).
-4. Makes the gateway's config watcher use polling instead of inotify
-   (round 5): on shared-host containers the per-user inotify instance
-   limit is exhausted, RustNotify raises at startup, and the gateway
-   crash-loops — polling needs no inotify file descriptors.
+4. Makes the gateway's config watcher poll the config file with plain
+   asyncio (round 6): on shared-host containers the per-user inotify
+   instance limit is exhausted, so watchfiles' RustNotify raises at
+   startup and the gateway crash-loops. watchfiles 1.3.0 builds its
+   RustNotify watcher even with force_polling=True — round 5 tried
+   that and it did not help (proven live on VibeNest) — so only a
+   watcher that never touches inotify works.
 
 Run from the Dockerfile AFTER ``pip install nanobot-ai==0.4.2`` (and
 re-runnable locally against a venv). Version-pinned and anchor-checked:
@@ -884,31 +887,51 @@ _AZURE_ERROR_REPLACEMENT = """        # PEGA round 4: never dump the raw provide
         msg = f"Error calling Azure OpenAI: {_pega_err_msg}" if _pega_err_msg else f"Error calling Azure OpenAI: {e}\""""
 
 # ---------------------------------------------------------------------------
-# Round 5 (2026-12-04) — VibeNest gateway crash-loop
+# Round 6 (2026-12-04) — VibeNest gateway crash-loop, round 5 did NOT fix it
 # ---------------------------------------------------------------------------
-# VibeNest Attempt 6177: the container runs, but the gateway restarts
-# every ~18 s and the bot never connects. The logs show, every cycle:
+# VibeNest Attempt 6179 (revision d11e5ab, the round-5 fix): the gateway
+# STILL crash-loops every ~18 s with the identical error —
 #   _rust_notify.WatchfilesRustInternalError: Error creating recommended
 #   watcher: Too many open files (os error 24)
-# raised in nanobot/config/watcher.py (watch_config_file) when awatch()
-# creates its RustNotify watcher. inotify_init fails with EMFILE when the
-# per-user inotify instance limit is exhausted — on a shared host many
-# tenants share one user, so the limit is eaten by other containers.
-# The watcher task raising kills the gateway (its task gather completes
-# -> shutdown -> start.sh restarts it), so the bot never gets past
-# "Starting bot (polling mode)". The same failure would hit Wispbyte.
-# Fix: poll the config file instead of watching it with inotify. Polling
-# (300 ms default) is plenty fast for a config file, and Pega restarts
-# the gateway itself whenever a model change lands (pega_ctl stages it
-# in pending_config.json), so nothing depends on the watcher firing.
+# The traceback proves force_polling=True reaches RustNotify, yet the
+# Rust watcher is still constructed and still fails: watchfiles 1.3.0's
+# awatch() ALWAYS builds a RustNotify watcher (main.py line ~257) and
+# passes force_polling into it — the flag only changes how the Rust
+# watcher behaves AFTER construction, it never skips the inotify
+# creation that fails. So polling via watchfiles cannot fix this.
+# Fix: replace watch_config_file with plain-asyncio mtime polling that
+# never imports or touches watchfiles/inotify at all. 1 s polling is
+# plenty fast for a config file, and Pega restarts the gateway itself
+# whenever a model change lands (pega_ctl stages it in
+# pending_config.json), so nothing depends on the watcher firing.
+# The same failure would hit Wispbyte (shared host), so this fix covers
+# both deploys.
 
-_WATCHER_ANCHOR = """    async for _changes in awatch(
+_WATCHER_ANCHOR = """async def watch_config_file(config_path: Path, on_change: Callable[[], None]) -> None:
+    \"\"\"Notify ``on_change`` after the configured file changes.\"\"\"
+    target = config_path.resolve(strict=False)
+
+    def is_config_file(_change: Change, changed_path: str) -> bool:
+        return Path(changed_path).resolve(strict=False) == target
+
+    async for _changes in awatch(
         target.parent,
         watch_filter=is_config_file,
         recursive=False,
-    ):"""
+    ):
+        on_change()"""
 
-_WATCHER_REPLACEMENT = """    async for _changes in awatch(
+# The whole round-5-patched function, as the legacy text: if the patch
+# runs on an install that already has the round-5 force_polling change,
+# migrate the whole function instead of failing on the missing anchor.
+_WATCHER_R5_FUNCTION = """async def watch_config_file(config_path: Path, on_change: Callable[[], None]) -> None:
+    \"\"\"Notify ``on_change`` after the configured file changes.\"\"\"
+    target = config_path.resolve(strict=False)
+
+    def is_config_file(_change: Change, changed_path: str) -> bool:
+        return Path(changed_path).resolve(strict=False) == target
+
+    async for _changes in awatch(
         target.parent,
         watch_filter=is_config_file,
         recursive=False,
@@ -917,7 +940,40 @@ _WATCHER_REPLACEMENT = """    async for _changes in awatch(
         # WatchfilesRustInternalError "Too many open files (os error 24)"
         # and the gateway crash-loops. Polling needs no inotify FDs.
         force_polling=True,
-    ):"""
+    ):
+        on_change()"""
+
+_WATCHER_REPLACEMENT = """async def watch_config_file(config_path: Path, on_change: Callable[[], None]) -> None:
+    \"\"\"Notify ``on_change`` after the configured file changes.
+
+    PEGA round 6: plain-asyncio mtime polling — no watchfiles, no
+    inotify. Shared-host containers (VibeNest, Wispbyte) exhaust the
+    per-user inotify instance limit, so watchfiles' RustNotify raises
+    WatchfilesRustInternalError "Too many open files (os error 24)" at
+    gateway startup and the gateway crash-loops. watchfiles 1.3.0 builds
+    its RustNotify watcher even with force_polling=True (round 5 proved
+    that live on VibeNest), so only a watcher that never touches inotify
+    works. 1 s polling is plenty fast for a config file, and Pega
+    restarts the gateway itself whenever a model change lands.
+    \"\"\"
+    import asyncio
+
+    target = config_path.resolve(strict=False)
+
+    def _signature() -> tuple[float, int] | None:
+        try:
+            st = target.stat()
+        except OSError:
+            return None
+        return (st.st_mtime, st.st_size)
+
+    last = _signature()
+    while True:
+        await asyncio.sleep(1.0)
+        now = _signature()
+        if now != last:
+            last = now
+            on_change()"""
 
 # ---------------------------------------------------------------------------
 # Main
@@ -991,9 +1047,9 @@ def main() -> int:
     az = base / "providers" / "azure_openai_provider.py"
     results.append(_apply(az, _AZURE_ERROR_ANCHOR, _AZURE_ERROR_REPLACEMENT, "azure _handle_error: no raw body dump"))
 
-    # 4c. Config watcher: force polling instead of inotify (round 5).
+    # 4c. Config watcher: pure-asyncio mtime polling, no inotify (round 6).
     wc = base / "config" / "watcher.py"
-    results.append(_apply(wc, _WATCHER_ANCHOR, _WATCHER_REPLACEMENT, "config watcher: force_polling (no inotify)"))
+    results.append(_apply(wc, _WATCHER_ANCHOR, _WATCHER_REPLACEMENT, "config watcher: pure-asyncio mtime polling (no inotify)", legacy_replacement=_WATCHER_R5_FUNCTION))
 
     # 5. /status header.
     hp = base / "utils" / "helpers.py"
