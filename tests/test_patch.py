@@ -185,9 +185,16 @@ class PatchCase(unittest.TestCase):
             self.assertNotIn('msg = f"Error: {body_text[:500]}"', text)
         handler = (base / "command" / "pega_commands.py").read_text(encoding="utf-8")
         self.assertIn("cmd_pegamodel", handler)
-        # Round 5: the config watcher must poll, not use inotify.
+        # Round 6: the config watcher must poll with plain asyncio —
+        # no watchfiles, no inotify. (The docstring mentions
+        # force_polling/RustNotify when explaining round 5, so assert on
+        # the code patterns, with the call paren / trailing comma.)
         watcher = (base / "config" / "watcher.py").read_text(encoding="utf-8")
-        self.assertIn("force_polling=True", watcher)
+        self.assertIn("_signature()", watcher)
+        self.assertIn("await asyncio.sleep(1.0)", watcher)
+        self.assertNotIn("awatch(", watcher)
+        self.assertNotIn("force_polling=True,", watcher)
+        self.assertNotIn("RustNotify(", watcher)
         for path in (
             base / "channels" / "telegram" / "runtime.py",
             base / "command" / "builtin.py",
