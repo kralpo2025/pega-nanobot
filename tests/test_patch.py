@@ -72,6 +72,8 @@ class PatchCase(unittest.TestCase):
             ("command/builtin.py", self.P._BUILTIN_RESTART_ANCHOR),
             ("providers/unconfigured_provider.py", self.P._UNCONFIGURED_ANCHOR),
             ("utils/helpers.py", self.P._STATUS_ANCHOR),
+            # Round 5: the watcher anchor is pristine text too.
+            ("config/watcher.py", self.P._WATCHER_ANCHOR),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             base = self._copy_pkg(tmp)
@@ -135,6 +137,7 @@ class PatchCase(unittest.TestCase):
             "providers/anthropic_provider.py",
             "providers/azure_openai_provider.py",
             "utils/helpers.py",
+            "config/watcher.py",
         ):
             src = VENV_NANOBOT / rel
             target = base / rel
@@ -182,6 +185,9 @@ class PatchCase(unittest.TestCase):
             self.assertNotIn('msg = f"Error: {body_text[:500]}"', text)
         handler = (base / "command" / "pega_commands.py").read_text(encoding="utf-8")
         self.assertIn("cmd_pegamodel", handler)
+        # Round 5: the config watcher must poll, not use inotify.
+        watcher = (base / "config" / "watcher.py").read_text(encoding="utf-8")
+        self.assertIn("force_polling=True", watcher)
         for path in (
             base / "channels" / "telegram" / "runtime.py",
             base / "command" / "builtin.py",
@@ -191,6 +197,7 @@ class PatchCase(unittest.TestCase):
             base / "providers" / "anthropic_provider.py",
             base / "providers" / "azure_openai_provider.py",
             base / "utils" / "helpers.py",
+            base / "config" / "watcher.py",
         ):
             py_compile.compile(str(path), doraise=True)
 
