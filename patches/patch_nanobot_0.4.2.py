@@ -17,7 +17,7 @@ Pega needs, proven by reading the installed package:
   ``/model`` completed with ``outcome=command`` while the gateway had no
   model). That is the only in-chat path for the FIRST model.
 
-So the patch does three things, all in nanobot's own mechanisms:
+So the patch does four things, all in nanobot's own mechanisms:
 
 1. Registers ``/pegamodel`` in the command router (via a handler module
    shipped next to this script) and lets the Telegram channel forward it.
@@ -27,6 +27,10 @@ So the patch does three things, all in nanobot's own mechanisms:
    the gate itself as defense in depth.
 3. Scrubs the word "nanobot" from every message the bot can send
    (/start, /help, the no-model error, /status, help header).
+4. Makes the gateway's config watcher use polling instead of inotify
+   (round 5): on shared-host containers the per-user inotify instance
+   limit is exhausted, RustNotify raises at startup, and the gateway
+   crash-loops — polling needs no inotify file descriptors.
 
 Run from the Dockerfile AFTER ``pip install nanobot-ai==0.4.2`` (and
 re-runnable locally against a venv). Version-pinned and anchor-checked:
@@ -880,6 +884,42 @@ _AZURE_ERROR_REPLACEMENT = """        # PEGA round 4: never dump the raw provide
         msg = f"Error calling Azure OpenAI: {_pega_err_msg}" if _pega_err_msg else f"Error calling Azure OpenAI: {e}\""""
 
 # ---------------------------------------------------------------------------
+# Round 5 (2026-12-04) — VibeNest gateway crash-loop
+# ---------------------------------------------------------------------------
+# VibeNest Attempt 6177: the container runs, but the gateway restarts
+# every ~18 s and the bot never connects. The logs show, every cycle:
+#   _rust_notify.WatchfilesRustInternalError: Error creating recommended
+#   watcher: Too many open files (os error 24)
+# raised in nanobot/config/watcher.py (watch_config_file) when awatch()
+# creates its RustNotify watcher. inotify_init fails with EMFILE when the
+# per-user inotify instance limit is exhausted — on a shared host many
+# tenants share one user, so the limit is eaten by other containers.
+# The watcher task raising kills the gateway (its task gather completes
+# -> shutdown -> start.sh restarts it), so the bot never gets past
+# "Starting bot (polling mode)". The same failure would hit Wispbyte.
+# Fix: poll the config file instead of watching it with inotify. Polling
+# (300 ms default) is plenty fast for a config file, and Pega restarts
+# the gateway itself whenever a model change lands (pega_ctl stages it
+# in pending_config.json), so nothing depends on the watcher firing.
+
+_WATCHER_ANCHOR = """    async for _changes in awatch(
+        target.parent,
+        watch_filter=is_config_file,
+        recursive=False,
+    ):"""
+
+_WATCHER_REPLACEMENT = """    async for _changes in awatch(
+        target.parent,
+        watch_filter=is_config_file,
+        recursive=False,
+        # PEGA round 5: shared-host containers exhaust the per-user
+        # inotify instance limit, so RustNotify raises
+        # WatchfilesRustInternalError "Too many open files (os error 24)"
+        # and the gateway crash-loops. Polling needs no inotify FDs.
+        force_polling=True,
+    ):"""
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -951,12 +991,16 @@ def main() -> int:
     az = base / "providers" / "azure_openai_provider.py"
     results.append(_apply(az, _AZURE_ERROR_ANCHOR, _AZURE_ERROR_REPLACEMENT, "azure _handle_error: no raw body dump"))
 
+    # 4c. Config watcher: force polling instead of inotify (round 5).
+    wc = base / "config" / "watcher.py"
+    results.append(_apply(wc, _WATCHER_ANCHOR, _WATCHER_REPLACEMENT, "config watcher: force_polling (no inotify)"))
+
     # 5. /status header.
     hp = base / "utils" / "helpers.py"
     results.append(_apply(hp, _STATUS_ANCHOR, _STATUS_REPLACEMENT, "status header"))
 
     # 6. Compile-check everything patched.
-    for path in (rt, bi, up, hp, handler_dst, oc, an, az):
+    for path in (rt, bi, up, hp, handler_dst, oc, an, az, wc):
         subprocess.run(
             [sys.executable, "-m", "py_compile", str(path)],
             check=True, capture_output=True,
