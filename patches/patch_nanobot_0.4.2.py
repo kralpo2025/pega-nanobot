@@ -16,6 +16,9 @@ Pega needs, proven by reading the installed package:
   command works with no provider configured (proven live: built-in
   ``/model`` completed with ``outcome=command`` while the gateway had no
   model). That is the only in-chat path for the FIRST model.
+* Group answers are streamed, and the streaming path never builds
+  ReplyParameters — so answers arrive as plain messages with no
+  reply-quote even though config.reply_to_message is true (round 8).
 
 So the patch does four things, all in nanobot's own mechanisms:
 
@@ -829,6 +832,221 @@ _RUNTIME_SEND_SANITIZE_REPLACEMENT = """        if msg.content and msg.content !
             reply_markup = self._build_keyboard(buttons) if buttons else None
             text = _pega_content"""
 
+# ---------------------------------------------------------------------------
+# Round 8 (2026-12-05) — streamed answers are not Telegram replies
+# ---------------------------------------------------------------------------
+# Live test in kralop (2026-12-05 ~16:35): the user wrote "پگا جواب بده
+# کارت دارم" and Pega answered "بله کرال، اینجام! بگو چه خبره" as a plain
+# message with NO reply-quote of his message. Root cause, proven by
+# reading the installed package: send() builds ReplyParameters from
+# msg.metadata["message_id"] when config.reply_to_message is true, and
+# the inbound metadata DOES carry message_id (runtime.py
+# _build_message_metadata) — but group answers are STREAMED (config
+# streaming: true), and the streaming path (send_delta) never builds
+# ReplyParameters at all. Rich drafts are private-only, so a group
+# answer is created by _start_legacy_stream, which called send_message
+# with no reply_parameters; every later chunk only edits that message,
+# so the answer can never become a reply. The same gap covers the
+# rich persist (_try_send_stream_rich) in private chats.
+# Fix: build reply_params once in send_delta and thread it through
+# every place the stream creates a message (legacy stream start,
+# stream-end extras, rich persist). The non-streaming send() is
+# untouched — it already replies correctly.
+
+_RUNTIME_STREAM_REPLY_HEAD_ANCHOR = """        \"\"\"Stream a rich draft in private chats, then persist the final message.\"\"\"
+        app = await self._wait_for_app()
+        if app is None:
+            return
+        meta = metadata or {}
+        int_chat_id = int(chat_id)"""
+
+_RUNTIME_STREAM_REPLY_HEAD_REPLACEMENT = """        \"\"\"Stream a rich draft in private chats, then persist the final message.\"\"\"
+        app = await self._wait_for_app()
+        if app is None:
+            return
+        meta = metadata or {}
+        int_chat_id = int(chat_id)
+        # PEGA round 8: streamed answers must reply to the trigger message.
+        # send() builds ReplyParameters from meta["message_id"], but this
+        # streaming path never did — so group answers arrived as plain
+        # messages with no reply-quote. Build it once here; the legacy
+        # stream start, the stream-end extras and the rich persist below
+        # all use it.
+        reply_params = None
+        if self.config.reply_to_message and meta.get("message_id"):
+            reply_params = ReplyParameters(
+                message_id=int(meta["message_id"]),
+                allow_sending_without_reply=True,
+            )"""
+
+_RUNTIME_LEGACY_STREAM_ANCHOR = """    async def _start_legacy_stream(
+        self,
+        chat_id: int,
+        buf: "_StreamBuf",
+        thread_kwargs: dict[str, int],
+    ) -> None:
+        app = self._require_app()
+        chunks = _split_telegram_markdown_html_chunks(buf.text, TELEGRAM_HTML_MAX_LEN)
+        for index, (markdown, _) in enumerate(chunks[:-1]):
+            await self._send_text(chat_id, markdown, thread_kwargs=thread_kwargs)
+            buf.text = "\\n".join(markdown for markdown, _ in chunks[index + 1:])
+        tail = chunks[-1][0]
+        sent = await self._call_with_retry(
+            app.bot.send_message,
+            chat_id=chat_id,
+            text=_strip_md_block(tail),
+            **thread_kwargs,
+        )
+        buf.text = tail
+        buf.message_id = sent.message_id
+        buf.draft_id = None"""
+
+_RUNTIME_LEGACY_STREAM_REPLACEMENT = """    async def _start_legacy_stream(
+        self,
+        chat_id: int,
+        buf: "_StreamBuf",
+        thread_kwargs: dict[str, int],
+        reply_params: ReplyParameters | None = None,
+    ) -> None:
+        # PEGA round 8: the first streamed message must reply to the
+        # trigger message like send() does — this is where a group answer
+        # is created (rich drafts are private-only), and the old code
+        # sent it with no reply_parameters at all.
+        app = self._require_app()
+        chunks = _split_telegram_markdown_html_chunks(buf.text, TELEGRAM_HTML_MAX_LEN)
+        for index, (markdown, _) in enumerate(chunks[:-1]):
+            await self._send_text(chat_id, markdown, reply_params, thread_kwargs=thread_kwargs)
+            buf.text = "\\n".join(markdown for markdown, _ in chunks[index + 1:])
+        tail = chunks[-1][0]
+        sent = await self._call_with_retry(
+            app.bot.send_message,
+            chat_id=chat_id,
+            text=_strip_md_block(tail),
+            reply_parameters=reply_params,
+            **thread_kwargs,
+        )
+        buf.text = tail
+        buf.message_id = sent.message_id
+        buf.draft_id = None"""
+
+_RUNTIME_STREAM_INITIAL_ANCHOR = """                if buf.draft_id is None:
+                    await self._start_legacy_stream(
+                        int_chat_id, buf, stream_thread_kwargs,
+                    )
+                buf.last_edit = now"""
+
+_RUNTIME_STREAM_INITIAL_REPLACEMENT = """                if buf.draft_id is None:
+                    await self._start_legacy_stream(
+                        int_chat_id, buf, stream_thread_kwargs, reply_params,
+                    )
+                buf.last_edit = now"""
+
+_RUNTIME_STREAM_DRAFT_FALLBACK_ANCHOR = """                    await self._start_legacy_stream(
+                        int_chat_id, buf, stream_thread_kwargs,
+                    )
+                    buf.last_edit = now
+                    return"""
+
+_RUNTIME_STREAM_DRAFT_FALLBACK_REPLACEMENT = """                    await self._start_legacy_stream(
+                        int_chat_id, buf, stream_thread_kwargs, reply_params,
+                    )
+                    buf.last_edit = now
+                    return"""
+
+_RUNTIME_STREAM_END_EXTRA_ANCHOR = """            for extra_html_chunk in extra_html_chunks:
+                try:
+                    await self._call_with_retry(
+                        app.bot.send_message,
+                        chat_id=int_chat_id, text=extra_html_chunk,
+                        parse_mode="HTML",
+                        **thread_kwargs,
+                    )
+                except Exception:
+                    await self._send_text(
+                        int_chat_id,
+                        extra_html_chunk,
+                        thread_kwargs=thread_kwargs,
+                    )"""
+
+_RUNTIME_STREAM_END_EXTRA_REPLACEMENT = """            for extra_html_chunk in extra_html_chunks:
+                try:
+                    await self._call_with_retry(
+                        app.bot.send_message,
+                        chat_id=int_chat_id, text=extra_html_chunk,
+                        parse_mode="HTML",
+                        reply_parameters=reply_params,
+                        **thread_kwargs,
+                    )
+                except Exception:
+                    await self._send_text(
+                        int_chat_id,
+                        extra_html_chunk,
+                        reply_params,
+                        thread_kwargs=thread_kwargs,
+                    )"""
+
+_RUNTIME_STREAM_RICH_ANCHOR = """    async def _try_send_stream_rich(
+        self,
+        chat_id: int,
+        content: str,
+        thread_kwargs: dict[str, int],
+    ) -> bool:
+        \"\"\"Persist one completed rich stream chunk.
+
+        ``False`` means Telegram rejected rich formatting before delivery and the
+        caller may use the legacy path. A timeout is treated as an ambiguous
+        success: retrying this non-idempotent method could duplicate a message
+        that Telegram already stored.
+        \"\"\"
+        app = self._require_app()
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "rich_message": self._rich_message_payload(content),
+            **thread_kwargs,
+        }"""
+
+_RUNTIME_STREAM_RICH_REPLACEMENT = """    async def _try_send_stream_rich(
+        self,
+        chat_id: int,
+        content: str,
+        thread_kwargs: dict[str, int],
+        reply_params: ReplyParameters | None = None,
+    ) -> bool:
+        \"\"\"Persist one completed rich stream chunk.
+
+        ``False`` means Telegram rejected rich formatting before delivery and the
+        caller may use the legacy path. A timeout is treated as an ambiguous
+        success: retrying this non-idempotent method could duplicate a message
+        that Telegram already stored.
+        \"\"\"
+        app = self._require_app()
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "rich_message": self._rich_message_payload(content),
+            **thread_kwargs,
+        }
+        if reply_params is not None:
+            # PEGA round 8: sendRichMessage uses reply_parameters
+            # (object), not reply_to_message_id — same shape as
+            # _try_send_rich.
+            if hasattr(reply_params, "message_id"):
+                payload["reply_parameters"] = {
+                    "message_id": cast(ReplyParameters, reply_params).message_id,
+                    "allow_sending_without_reply": True,
+                }
+            else:
+                payload["reply_parameters"] = reply_params"""
+
+_RUNTIME_STREAM_RICH_PERSIST_ANCHOR = """                for index, rich_chunk in enumerate(rich_chunks):
+                    if self._rich_streaming_enabled() and await self._try_send_stream_rich(
+                        int_chat_id, rich_chunk, thread_kwargs,
+                    ):"""
+
+_RUNTIME_STREAM_RICH_PERSIST_REPLACEMENT = """                for index, rich_chunk in enumerate(rich_chunks):
+                    if self._rich_streaming_enabled() and await self._try_send_stream_rich(
+                        int_chat_id, rich_chunk, thread_kwargs, reply_params,
+                    ):"""
+
 _OPENAI_COMPAT_ERROR_ANCHOR = """        msg = f"Error: {body_text.strip()[:500]}" if body_text.strip() else f"Error calling LLM: {e}\""""
 
 _OPENAI_COMPAT_ERROR_REPLACEMENT = """        # PEGA round 4: never dump the raw provider error body into the
@@ -1026,6 +1244,15 @@ def main() -> int:
     results.append(_apply(rt, _RUNTIME_GATE_TIMEOUT_ANCHOR, _RUNTIME_GATE_TIMEOUT_REPLACEMENT, "gate timeout 10s -> 25s"))
     results.append(_apply(rt, _RUNTIME_SANITIZER_ANCHOR, _RUNTIME_SANITIZER_REPLACEMENT, "Pega outbound sanitizer"))
     results.append(_apply(rt, _RUNTIME_SEND_SANITIZE_ANCHOR, _RUNTIME_SEND_SANITIZE_REPLACEMENT, "send(): sanitize outbound text"))
+    # Round 8: streamed answers must be real Telegram replies (the stream
+    # path never built ReplyParameters, so group answers had no quote).
+    results.append(_apply(rt, _RUNTIME_STREAM_REPLY_HEAD_ANCHOR, _RUNTIME_STREAM_REPLY_HEAD_REPLACEMENT, "send_delta: build reply_params from trigger message"))
+    results.append(_apply(rt, _RUNTIME_LEGACY_STREAM_ANCHOR, _RUNTIME_LEGACY_STREAM_REPLACEMENT, "legacy stream start replies to trigger"))
+    results.append(_apply(rt, _RUNTIME_STREAM_INITIAL_ANCHOR, _RUNTIME_STREAM_INITIAL_REPLACEMENT, "stream initial send passes reply_params"))
+    results.append(_apply(rt, _RUNTIME_STREAM_DRAFT_FALLBACK_ANCHOR, _RUNTIME_STREAM_DRAFT_FALLBACK_REPLACEMENT, "stream draft fallback passes reply_params"))
+    results.append(_apply(rt, _RUNTIME_STREAM_END_EXTRA_ANCHOR, _RUNTIME_STREAM_END_EXTRA_REPLACEMENT, "stream-end extra chunks pass reply_params"))
+    results.append(_apply(rt, _RUNTIME_STREAM_RICH_ANCHOR, _RUNTIME_STREAM_RICH_REPLACEMENT, "stream rich persist accepts reply_params"))
+    results.append(_apply(rt, _RUNTIME_STREAM_RICH_PERSIST_ANCHOR, _RUNTIME_STREAM_RICH_PERSIST_REPLACEMENT, "stream-end rich persist passes reply_params"))
 
     # 3. Command registration + help + status.
     bi = base / "command" / "builtin.py"
