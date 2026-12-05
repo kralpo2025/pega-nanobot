@@ -74,6 +74,15 @@ class PatchCase(unittest.TestCase):
             ("utils/helpers.py", self.P._STATUS_ANCHOR),
             # Round 5: the watcher anchor is pristine text too.
             ("config/watcher.py", self.P._WATCHER_ANCHOR),
+            # Round 8: the streaming-reply anchors are pristine text too
+            # (no earlier step touched send_delta or the stream helpers).
+            ("channels/telegram/runtime.py", self.P._RUNTIME_STREAM_REPLY_HEAD_ANCHOR),
+            ("channels/telegram/runtime.py", self.P._RUNTIME_LEGACY_STREAM_ANCHOR),
+            ("channels/telegram/runtime.py", self.P._RUNTIME_STREAM_INITIAL_ANCHOR),
+            ("channels/telegram/runtime.py", self.P._RUNTIME_STREAM_DRAFT_FALLBACK_ANCHOR),
+            ("channels/telegram/runtime.py", self.P._RUNTIME_STREAM_END_EXTRA_ANCHOR),
+            ("channels/telegram/runtime.py", self.P._RUNTIME_STREAM_RICH_ANCHOR),
+            ("channels/telegram/runtime.py", self.P._RUNTIME_STREAM_RICH_PERSIST_ANCHOR),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             base = self._copy_pkg(tmp)
@@ -162,6 +171,10 @@ class PatchCase(unittest.TestCase):
             "pega gate unavailable; dropping group message",
             "pega: dropping internal outbound text",
             "pega: replacing raw provider error in outbound text",
+            # Round 8: streamed answers are real Telegram replies.
+            "PEGA round 8",
+            "reply_params: ReplyParameters | None = None,",
+            "reply_parameters=reply_params,",
         ):
             self.assertIn(marker, rt)
         for name in (
