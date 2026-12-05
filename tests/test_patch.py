@@ -90,6 +90,14 @@ class PatchCase(unittest.TestCase):
             ("channels/telegram/runtime.py", self.P._RUNTIME_INLINE_EXT_IMPORT_ANCHOR),
             ("channels/telegram/runtime.py", self.P._RUNTIME_INLINE_HANDLERS_ANCHOR),
             ("channels/telegram/runtime.py", self.P._RUNTIME_INLINE_METHODS_ANCHOR),
+            # Round 10: the guest-mode register + methods anchors are
+            # pristine text too (no earlier step touched the /start
+            # handler line or the _on_callback_query def line). The two
+            # allowed_updates anchors are POST-round-9 text, so they are
+            # NOT checked here — the patch-apply tests below verify the
+            # "guest_message" entries instead.
+            ("channels/telegram/runtime.py", self.P._RUNTIME_GUEST_REGISTER_ANCHOR),
+            ("channels/telegram/runtime.py", self.P._RUNTIME_GUEST_METHODS_ANCHOR),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             base = self._copy_pkg(tmp)
@@ -188,13 +196,33 @@ class PatchCase(unittest.TestCase):
             "_pega_inline_results",
             "InlineQueryHandler(self._on_inline_query)",
             '"inline_query"',
+            # Round 10: Telegram Guest Mode (Bot API 10.0).
+            "PEGA round 10",
+            "_on_guest_message",
+            "_pega_guest_result",
+            "filters.UpdateType.GUEST_MESSAGE",
+            '"guest_message"',
+            'allowed_updates = ["message", "callback_query", "inline_query", "guest_message"]',
+            'allowed_updates = ["message", "inline_query", "guest_message"]',
         ):
             self.assertIn(marker, rt)
+        # The guest handler must be registered FIRST — a guest update's
+        # effective_message IS the guest message, so /start and the
+        # general message handler would otherwise match it first.
+        self.assertLess(
+            rt.index("filters.UpdateType.GUEST_MESSAGE"),
+            rt.index('filters.Regex(r"^/start'),
+        )
+        self.assertLess(
+            rt.index("filters.UpdateType.GUEST_MESSAGE"),
+            rt.index("self._on_message"),
+        )
         for name in (
             "_pega_run", "_pega_gate_update", "_pega_react",
             "_pega_handle_button", "_pega_handle_wizard_text",
             "_pega_sanitize_outbound",
             "_on_inline_query", "_pega_inline_results",
+            "_on_guest_message", "_pega_guest_result",
         ):
             # "def NAME(" counts async defs too ("async def NAME(" contains
             # it); the trailing "(" keeps _pega_run apart from _pega_run_*.
