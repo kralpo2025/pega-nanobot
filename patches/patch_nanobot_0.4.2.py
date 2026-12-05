@@ -1232,6 +1232,146 @@ _AZURE_ERROR_REPLACEMENT = """        # PEGA round 4: never dump the raw provide
         msg = f"Error calling Azure OpenAI: {_pega_err_msg}" if _pega_err_msg else f"Error calling Azure OpenAI: {e}\""""
 
 # ---------------------------------------------------------------------------
+# Round 10 (2026-12-05): Telegram Guest Mode (Bot API 10.0, May 2026) —
+# the Vega-style behavior the user asked for. An @mention in a chat the
+# bot is NOT a member of arrives as Update.guest_message: the bot posts
+# ONE reply AS ITSELF in that chat (answerGuestQuery). This is NOT inline
+# mode: inline results are sent BY THE USER marked "via @bot"; guest
+# replies are posted BY THE BOT as incoming messages. Nanobot 0.4.2 has
+# NO guest-message support (no guest_message anywhere in
+# channels/telegram/ or agent/) — same situation as round-9 inline
+# queries. So the channel gets a MessageHandler on
+# filters.UpdateType.GUEST_MESSAGE, "guest_message" joins
+# allowed_updates (otherwise the updater never delivers guest
+# messages), and the handler answers via pega_ctl guest-answer
+# (admin-only, silent for strangers — NO answerGuestQuery call at all).
+#
+# Ordering matters: the handler is registered FIRST, before /start and
+# before the general message handler. Update.effective_message of a
+# guest update IS the guest message, so filters.TEXT (and the ^/start
+# regex, if the mention follows a command) would match it and the
+# normal handlers would try to answer a chat the bot cannot send to.
+# Handlers in group 0 are checked in registration order and the first
+# match blocks the rest, so first registration guarantees the guest
+# handler owns every guest update. The answer goes through
+# Message.answer_guest_query (PTB 22.8 shortcut) — never sendMessage:
+# there is no usable chat_id, the bot is not a member.
+# Guest Mode itself must be enabled by the owner in @BotFather (bot
+# settings Mini App -> Guest Mode ON); without it Telegram never
+# delivers guest messages.
+# ---------------------------------------------------------------------------
+
+_RUNTIME_GUEST_REGISTER_ANCHOR = """        # Add command handlers (using Regex to support @username suffixes before bot initialization)
+        self._app.add_handler(MessageHandler(filters.Regex(r"^/start(?:@\\w+)?$"), self._on_start))"""
+
+_RUNTIME_GUEST_REGISTER_REPLACEMENT = """        # PEGA round 10: Guest Mode (Bot API 10.0). Registered FIRST —
+        # a guest update's effective_message IS the guest message, so
+        # filters.TEXT and the ^/start regex would otherwise match it
+        # and the normal handlers would try to answer a chat the bot
+        # cannot send to. First match in group 0 blocks the rest.
+        self._app.add_handler(MessageHandler(
+            filters.UpdateType.GUEST_MESSAGE, self._on_guest_message
+        ))
+
+        # Add command handlers (using Regex to support @username suffixes before bot initialization)
+        self._app.add_handler(MessageHandler(filters.Regex(r"^/start(?:@\\w+)?$"), self._on_start))"""
+
+# NB: these two anchors are POST-round-9 text (round 9's handlers
+# replacement wrote the "inline_query" entries). They are applied after
+# the round-9 steps in main(), so they match by then.
+_RUNTIME_GUEST_ALLOWED_KEYBOARDS_ANCHOR = """            allowed_updates = ["message", "callback_query", "inline_query"]"""
+
+_RUNTIME_GUEST_ALLOWED_KEYBOARDS_REPLACEMENT = """            allowed_updates = ["message", "callback_query", "inline_query", "guest_message"]"""
+
+_RUNTIME_GUEST_ALLOWED_NOKEYBOARDS_ANCHOR = """            allowed_updates = ["message", "inline_query"]"""
+
+_RUNTIME_GUEST_ALLOWED_NOKEYBOARDS_REPLACEMENT = """            allowed_updates = ["message", "inline_query", "guest_message"]"""
+
+_RUNTIME_GUEST_METHODS_ANCHOR = """    async def _on_callback_query(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:"""
+
+_RUNTIME_GUEST_METHODS_REPLACEMENT = """    # -- PEGA (round 10): Telegram Guest Mode (Bot API 10.0) --------------
+    # An @mention in a chat the bot is NOT a member of arrives as
+    # Update.guest_message: one message, one reply, posted AS the bot.
+    # Authorization is the admin list (main admin + designated admins)
+    # via pega_ctl guest-answer; a stranger gets NO answerGuestQuery call
+    # at all (silent — nothing appears in the chat). The answer is a
+    # one-shot chat-completions call through the configured provider
+    # (pega_ctl), NOT the agent loop — a guest query has no chat/session
+    # for a turn, and continuity comes from the per-caller history
+    # pega_ctl keeps in state. Guest Mode itself must be enabled by the
+    # owner in @BotFather (bot settings Mini App -> Guest Mode ON);
+    # without it Telegram never delivers guest messages.
+
+    async def _on_guest_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = getattr(update, "guest_message", None)
+        if msg is None or getattr(msg, "from_user", None) is None:
+            return
+        if not getattr(msg, "guest_query_id", None):
+            return
+        user_id = int(msg.from_user.id)
+        text = (getattr(msg, "text", None) or "").strip()
+        reply_to = getattr(msg, "reply_to_message", None)
+        reply_to_text = ""
+        if reply_to is not None:
+            reply_to_text = (getattr(reply_to, "text", None) or "").strip()
+        argv = ["guest-answer", "--user-id", str(user_id), "--text", text]
+        if reply_to_text:
+            argv += ["--reply-to-text", reply_to_text]
+        result = await self._pega_run(argv, timeout=40.0)
+        if result is None or not result.get("allowed", False):
+            # pega_ctl unavailable OR unauthorized user: NO answerGuestQuery
+            # call at all — nothing appears in the chat.
+            return
+        article = self._pega_guest_result(result)
+        if article is None:
+            return
+        try:
+            # Message.answer_guest_query (PTB 22.8 shortcut) posts the
+            # single result AS the bot. Never sendMessage: the bot is
+            # not a member of the guest chat and has no usable chat_id.
+            await msg.answer_guest_query(article)
+        except Exception as exc:  # noqa: BLE001 - guest answer must never crash ingress
+            self.logger.debug("guest answer failed: {}", exc)
+
+    @staticmethod
+    def _pega_guest_result(result: dict[str, Any] | None) -> Any | None:
+        \"\"\"Build the single InlineQueryResultArticle for a guest-answer verdict.\"\"\"
+        if result is None or not result.get("allowed", False):
+            # pega_ctl unavailable OR unauthorized user: no article.
+            return None
+        if result.get("hint"):
+            body = str(result.get("reply") or "")
+            return InlineQueryResultArticle(
+                id="pega-guest-hint",
+                title="پگا — سلام!",
+                description="Ask Pega anything",
+                input_message_content=InputTextMessageContent(body),
+            )
+        if result.get("ok") and result.get("answer"):
+            answer = str(result["answer"])[:3500]
+            title = (answer.split("\\n", 1)[0].strip() or "پگا")[:60]
+            return InlineQueryResultArticle(
+                id="pega-guest-answer",
+                title=title,
+                description=answer[:100],
+                input_message_content=InputTextMessageContent(answer),
+            )
+        # no_model / provider_error / bad_key: one short article with the
+        # (authorized-only) explanation pega_ctl already prepared.
+        body = str(result.get("reply") or "")
+        if not body:
+            body = "الان نتونستم جواب بدم — یه لحظه دیگه دوباره امتحان کن."
+        return InlineQueryResultArticle(
+            id="pega-guest-note",
+            title="پگا",
+            description=body[:100],
+            input_message_content=InputTextMessageContent(body),
+        )
+
+    async def _on_callback_query(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:"""
+
+
+# ---------------------------------------------------------------------------
 # Round 6 (2026-12-04) — VibeNest gateway crash-loop, round 5 did NOT fix it
 # ---------------------------------------------------------------------------
 # VibeNest Attempt 6179 (revision d11e5ab, the round-5 fix): the gateway
@@ -1385,8 +1525,17 @@ def main() -> int:
     # joins allowed_updates, and the handler answers via pega_ctl.
     results.append(_apply(rt, _RUNTIME_INLINE_TELEGRAM_IMPORT_ANCHOR, _RUNTIME_INLINE_TELEGRAM_IMPORT_REPLACEMENT, "telegram imports + InlineQueryResultArticle/InputTextMessageContent"))
     results.append(_apply(rt, _RUNTIME_INLINE_EXT_IMPORT_ANCHOR, _RUNTIME_INLINE_EXT_IMPORT_REPLACEMENT, "telegram.ext imports + InlineQueryHandler"))
-    results.append(_apply(rt, _RUNTIME_INLINE_HANDLERS_ANCHOR, _RUNTIME_INLINE_HANDLERS_REPLACEMENT, "inline query handler registered + allowed_updates"))
-    results.append(_apply(rt, _RUNTIME_INLINE_METHODS_ANCHOR, _RUNTIME_INLINE_METHODS_REPLACEMENT, "inline mode handlers (_on_inline_query + _pega_inline_results)"))
+    results.append(_apply(rt, _RUNTIME_INLINE_HANDLERS_ANCHOR, _RUNTIME_INLINE_HANDLERS_REPLACEMENT, "inline query handler registered + allowed_updates", also_applied=(_RUNTIME_GUEST_ALLOWED_KEYBOARDS_REPLACEMENT, _RUNTIME_GUEST_ALLOWED_NOKEYBOARDS_REPLACEMENT)))
+    results.append(_apply(rt, _RUNTIME_INLINE_METHODS_ANCHOR, _RUNTIME_INLINE_METHODS_REPLACEMENT, "inline mode handlers (_on_inline_query + _pega_inline_results)", also_applied=(_RUNTIME_GUEST_METHODS_REPLACEMENT,)))
+    # Round 10: Telegram Guest Mode (Bot API 10.0) — @mentions in chats
+    # the bot is NOT a member of arrive as Update.guest_message. The
+    # handler is registered FIRST (a guest update's effective_message IS
+    # the guest message, so the normal handlers would match it), and
+    # "guest_message" joins allowed_updates (post-round-9 text).
+    results.append(_apply(rt, _RUNTIME_GUEST_REGISTER_ANCHOR, _RUNTIME_GUEST_REGISTER_REPLACEMENT, "guest handler registered first"))
+    results.append(_apply(rt, _RUNTIME_GUEST_ALLOWED_KEYBOARDS_ANCHOR, _RUNTIME_GUEST_ALLOWED_KEYBOARDS_REPLACEMENT, "allowed_updates + guest_message (keyboards)"))
+    results.append(_apply(rt, _RUNTIME_GUEST_ALLOWED_NOKEYBOARDS_ANCHOR, _RUNTIME_GUEST_ALLOWED_NOKEYBOARDS_REPLACEMENT, "allowed_updates + guest_message (no keyboards)"))
+    results.append(_apply(rt, _RUNTIME_GUEST_METHODS_ANCHOR, _RUNTIME_GUEST_METHODS_REPLACEMENT, "guest mode handlers (_on_guest_message + _pega_guest_result)"))
 
     # 3. Command registration + help + status.
     bi = base / "command" / "builtin.py"
