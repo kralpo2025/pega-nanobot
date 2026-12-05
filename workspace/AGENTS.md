@@ -124,7 +124,10 @@ admin to wait a moment.
   lines; stats must look impressive at a glance, columns lined up, key
   numbers easy to spot. Long explanatory answers go in expandable
   `<blockquote expandable>` with a compact summary visible and the details
-  collapsed — never a wall of text.
+  collapsed — never a wall of text. Use rich messages generously: plain
+  only for ordinary short messages; for questions, explanations and
+  technical/scientific content always use rich messages with the full
+  palette, done well.
 
 ## 6. The main admin is never blacklisted
 
