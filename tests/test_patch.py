@@ -83,6 +83,13 @@ class PatchCase(unittest.TestCase):
             ("channels/telegram/runtime.py", self.P._RUNTIME_STREAM_END_EXTRA_ANCHOR),
             ("channels/telegram/runtime.py", self.P._RUNTIME_STREAM_RICH_ANCHOR),
             ("channels/telegram/runtime.py", self.P._RUNTIME_STREAM_RICH_PERSIST_ANCHOR),
+            # Round 9: the inline-mode anchors are pristine text too (no
+            # earlier step touched the telegram imports, the _start_app
+            # allowed_updates block, or the _on_callback_query def line).
+            ("channels/telegram/runtime.py", self.P._RUNTIME_INLINE_TELEGRAM_IMPORT_ANCHOR),
+            ("channels/telegram/runtime.py", self.P._RUNTIME_INLINE_EXT_IMPORT_ANCHOR),
+            ("channels/telegram/runtime.py", self.P._RUNTIME_INLINE_HANDLERS_ANCHOR),
+            ("channels/telegram/runtime.py", self.P._RUNTIME_INLINE_METHODS_ANCHOR),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             base = self._copy_pkg(tmp)
@@ -175,12 +182,19 @@ class PatchCase(unittest.TestCase):
             "PEGA round 8",
             "reply_params: ReplyParameters | None = None,",
             "reply_parameters=reply_params,",
+            # Round 9: Telegram inline mode (Vega-style).
+            "PEGA round 9",
+            "_on_inline_query",
+            "_pega_inline_results",
+            "InlineQueryHandler(self._on_inline_query)",
+            '"inline_query"',
         ):
             self.assertIn(marker, rt)
         for name in (
             "_pega_run", "_pega_gate_update", "_pega_react",
             "_pega_handle_button", "_pega_handle_wizard_text",
             "_pega_sanitize_outbound",
+            "_on_inline_query", "_pega_inline_results",
         ):
             # "def NAME(" counts async defs too ("async def NAME(" contains
             # it); the trailing "(" keeps _pega_run apart from _pega_run_*.
