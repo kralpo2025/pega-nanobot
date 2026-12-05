@@ -4,7 +4,7 @@ FROM python:3.13-slim
 
 # Cache-bust: change this on every fix round so VibeNest rebuilds the
 # image from the current repo instead of reusing a stale cached image.
-ARG PEGA_BUILD=round9-20261205
+ARG PEGA_BUILD=round10-20261205
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -21,7 +21,7 @@ RUN apt-get update \
 # install nanobot-ai alone does NOT pull in.
 RUN pip install --no-cache-dir \
       nanobot-ai==0.4.2 \
-      "python-telegram-bot[socks,webhooks]>=22.6,<23.0" \
+      "python-telegram-bot[socks,webhooks]>=22.8,<23.0" \
       socksio python-socks \
       ddgs edge-tts yt-dlp httpx cryptography
 

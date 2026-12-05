@@ -9,4 +9,5 @@ yt-dlp>=2025.1.1
 httpx>=0.28
 cryptography>=44.0
 # Telegram channel deps (also pinned in the Dockerfile):
-# python-telegram-bot[socks,webhooks]>=22.6,<23.0, socksio, python-socks
+# python-telegram-bot[socks,webhooks]>=22.8,<23.0, socksio, python-socks
+# (>=22.8: Guest Mode — Update.guest_message, Bot.answer_guest_query)
