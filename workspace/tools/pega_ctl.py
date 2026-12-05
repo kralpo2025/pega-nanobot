@@ -1699,6 +1699,177 @@ def cmd_simple(args: argparse.Namespace, kind: str) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Inline mode (Vega-style, round 9)
+# ---------------------------------------------------------------------------
+# Typing "@Pega_aiBot <question>" in ANY 1:1 chat surfaces an inline
+# result that answers right there; replying to Pega's message and typing
+# @Pega_aiBot again continues the conversation. Only users authorized by
+# the main admin may use inline — the authorized set is the admin list
+# (main admin + designated admins, managed by add-admin/remove-admin).
+# A stranger gets NO results at all (silent — the channel answers with an
+# empty list, so nothing leaks). The answer is a one-shot chat-completions
+# call through the configured provider (same shape as the wizard's live
+# test) — NOT the agent loop: an inline query has no chat/session for a
+# turn, and the answer must arrive within seconds.
+
+INLINE_SYSTEM_FA = (
+    "تو پگا هستی — یه ربات تلگرامی بامزه و انسانی که کرال ساخته. به سوال "
+    "کاربر کوتاه، مستقیم و انسانی جواب بده، به زبان خودش (فارسی). جواب "
+    "جمع‌وجور باشه؛ توضیح طولانی نده. اگه پرسید کی تو رو ساخته، بگو کرال."
+)
+INLINE_SYSTEM_EN = (
+    "You are Pega — a witty, human-like Telegram bot built by Kral. "
+    "Answer the user's question briefly, directly and humanly, in their "
+    "own language (English). Keep it short and compact; no long "
+    "explanations. If asked who made you, say Kral."
+)
+
+INLINE_NO_MODEL = {
+    "fa": "هنوز مدلی برای پگا تنظیم نشده — ادمین اصلی باید با /pegamodel تو پی‌وی بات یه مدل اضافه کنه.",
+    "en": "No model is configured for Pega yet — the main admin must add one with /pegamodel in the bot's private chat.",
+}
+INLINE_TRY_AGAIN = {
+    "fa": "الان نتونستم جواب بدم — یه لحظه دیگه دوباره امتحان کن.",
+    "en": "I couldn't answer right now — try again in a moment.",
+}
+
+INLINE_ANSWER_MAX_CHARS = 3500
+
+
+def _is_inline_allowed(state: dict, user_id: int) -> bool:
+    """Inline mode is for the main admin + designated admins only."""
+    if user_id == MAIN_ADMIN_ID:
+        return True
+    try:
+        return user_id in [int(x) for x in state.get("admins", [])]
+    except (TypeError, ValueError):
+        return False
+
+
+def _active_model_entry(state: dict) -> tuple[str | None, dict | None]:
+    name = state.get("active_model")
+    if not name:
+        return None, None
+    entry = state.get("models", {}).get(name)
+    return (name, entry) if isinstance(entry, dict) else (None, None)
+
+
+def _chat_completions_answer(
+    base_url: str, api_key: str, model_id: str, question: str, lang: str,
+    timeout: float = 25.0,
+) -> tuple[bool, str]:
+    """One-shot short answer from the configured provider.
+
+    Same chat/completions shape as the wizard's live test, but with a real
+    question and a short Pega system prompt. Returns (ok, answer-or-detail).
+    """
+    import httpx
+
+    url = base_url.rstrip("/") + "/chat/completions"
+    system = INLINE_SYSTEM_FA if lang == "fa" else INLINE_SYSTEM_EN
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.post(
+                url,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model_id,
+                    "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": question},
+                    ],
+                    "max_tokens": 600,
+                },
+            )
+    except Exception as exc:  # noqa: BLE001 - report, don't crash
+        return False, f"request failed: {exc}"
+    if resp.status_code != 200:
+        return False, f"HTTP {resp.status_code}: {resp.text[:200]}"
+    try:
+        body = resp.json()
+    except ValueError:
+        return False, "provider returned non-JSON"
+    choices = body.get("choices") or []
+    if not choices:
+        return False, "provider returned no choices"
+    content = (choices[0].get("message") or {}).get("content")
+    if not content or not str(content).strip():
+        return False, "provider returned empty content"
+    return True, str(content).strip()[:INLINE_ANSWER_MAX_CHARS]
+
+
+def cmd_inline_gate(args: argparse.Namespace) -> int:
+    state = load_state()
+    print(json.dumps(
+        {"allowed": _is_inline_allowed(state, int(args.user_id))},
+        ensure_ascii=False,
+    ))
+    return 0
+
+
+def cmd_inline_answer(args: argparse.Namespace) -> int:
+    state = load_state()
+    user_id = int(args.user_id)
+    text = (args.text or "").strip()
+    lang = detect_lang(text)
+    if not _is_inline_allowed(state, user_id):
+        print(json.dumps(
+            {"ok": False, "allowed": False, "error": "not_allowed"},
+            ensure_ascii=False,
+        ))
+        return 0
+    if not text:
+        # Bare "@Pega_aiBot" with no question: a hint article, so the user
+        # sees the bot works and knows what to type.
+        bot_name = state.get("bot", {}).get("username") or "Pega_aiBot"
+        hint = (
+            f"سلام! سوالت رو بعد از @{bot_name} بنویس تا جواب بدم 👋\n"
+            f"Hi! Type your question after @{bot_name} and I'll answer."
+        )
+        print(json.dumps(
+            {"ok": True, "allowed": True, "hint": True, "reply": hint,
+             "language": "fa"},
+            ensure_ascii=False,
+        ))
+        return 0
+    _name, entry = _active_model_entry(state)
+    if entry is None:
+        print(json.dumps(
+            {"ok": False, "allowed": True, "error": "no_model",
+             "reply": INLINE_NO_MODEL[lang], "language": lang},
+            ensure_ascii=False,
+        ))
+        return 0
+    try:
+        api_key = decrypt_secret(entry["key_enc"])
+    except Exception:  # noqa: BLE001 - a corrupt key must not crash inline
+        print(json.dumps(
+            {"ok": False, "allowed": True, "error": "bad_key",
+             "reply": INLINE_TRY_AGAIN[lang], "language": lang},
+            ensure_ascii=False,
+        ))
+        return 0
+    ok, answer = _chat_completions_answer(
+        entry["base_url"], api_key, entry["model_id"], text, lang,
+    )
+    if not ok:
+        print(json.dumps(
+            {"ok": False, "allowed": True, "error": "provider_error",
+             "reply": INLINE_TRY_AGAIN[lang], "language": lang},
+            ensure_ascii=False,
+        ))
+        return 0
+    print(json.dumps(
+        {"ok": True, "allowed": True, "answer": answer, "language": lang},
+        ensure_ascii=False,
+    ))
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1796,6 +1967,15 @@ def build_parser() -> argparse.ArgumentParser:
     ws = sub.add_parser("wizard-status", help="report the active model flow for an admin")
     ws.add_argument("--user-id", required=True)
     ws.set_defaults(func=cmd_wizard_status)
+
+    ig = sub.add_parser("inline-gate", help="is this user allowed to use inline mode (admins only)")
+    ig.add_argument("--user-id", required=True)
+    ig.set_defaults(func=cmd_inline_gate)
+
+    ia = sub.add_parser("inline-answer", help="answer one inline query (authorized users only)")
+    ia.add_argument("--user-id", required=True)
+    ia.add_argument("--text", default="")
+    ia.set_defaults(func=cmd_inline_answer)
 
     sc = sub.add_parser("sync-config", help="merge the state model registry into config.json")
     sc.set_defaults(func=cmd_sync_config)
