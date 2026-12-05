@@ -91,6 +91,12 @@ REQUEST_MARKERS = [
     "دانلود", "سرچ", "جستجو", "پیدا", "ترجمه", "خلاصه", "چک", "تست",
     "پخش", "پلی", "بفرست", "بذار", "بزن", "بخون", "بخوان", "توضیح",
     "چیه", "چیست", "چطور", "چجوری", "کجاست", "کیه", "چند",
+    # Round 8 (2026-12-05): direct calls TO Pega ("پگا کجای" — where are
+    # you) are questions addressed to it, not talk about it; without these
+    # the gate only reacted and never answered.
+    "کجای", "کجایی", "هستی", "خوبی", "چطوری", "چطوره", "سلام", "درود",
+    "بیا", "نیستی", "می‌شنوی", "میشنوی", "گوش کن", "بیدار",
+    "are you", "hello", "hey",
     "do", "tell", "send", "download", "search", "find", "make", "write",
     "translate", "summarize", "summary", "get", "bring", "check", "test",
     "play", "what", "who", "how", "where", "when", "why", "can you",
@@ -327,8 +333,14 @@ def pick_reaction(text: str, message_id: int) -> str:
         return "😂"
     if any(w in t for w in ("مرسی", "ممنون", "تشکر", "thanks", "thank you", "thx")):
         return "🙏"
-    if any(w in t for w in ("سلام", "hello", "hi ", "hey", "صبح", "شب بخیر")):
+    # Round 8 (2026-12-05): a direct call gets a wave, not a random emoji —
+    # someone asking where you are ("کجای") gets 👋, someone asking how
+    # you are gets 😊. These rules run before the "؟" rule so "پگا کجای؟"
+    # waves instead of wondering.
+    if any(w in t for w in ("سلام", "درود", "کجای", "کجایی", "hello", "hi ", "hey", "صبح", "شب بخیر")):
         return "👋"
+    if any(w in t for w in ("خوبی", "چطوری", "چطوره")):
+        return "😊"
     if "؟" in t or "?" in t:
         return "🤔"
     if any(w in t for w in ("🎉", "مبارک", "تبریک", "congrats", "awesome", "عالیه", "فوق‌العاده")):
