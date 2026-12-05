@@ -20,7 +20,7 @@ Pega needs, proven by reading the installed package:
   ReplyParameters — so answers arrive as plain messages with no
   reply-quote even though config.reply_to_message is true (round 8).
 
-So the patch does four things, all in nanobot's own mechanisms:
+So the patch does five things, all in nanobot's own mechanisms:
 
 1. Registers ``/pegamodel`` in the command router (via a handler module
    shipped next to this script) and lets the Telegram channel forward it.
@@ -37,6 +37,10 @@ So the patch does four things, all in nanobot's own mechanisms:
    RustNotify watcher even with force_polling=True — round 5 tried
    that and it did not help (proven live on VibeNest) — so only a
    watcher that never touches inotify works.
+5. Telegram inline mode (round 9, Vega-style): nanobot has no
+   InlineQueryHandler at all, so the channel registers one and
+   "inline_query" joins allowed_updates; the handler answers via
+   pega_ctl inline-answer (admin-only, silent for strangers).
 
 Run from the Dockerfile AFTER ``pip install nanobot-ai==0.4.2`` (and
 re-runnable locally against a venv). Version-pinned and anchor-checked:
@@ -1047,6 +1051,129 @@ _RUNTIME_STREAM_RICH_PERSIST_REPLACEMENT = """                for index, rich_ch
                         int_chat_id, rich_chunk, thread_kwargs, reply_params,
                     ):"""
 
+# Round 9 (2026-12-05): Telegram inline mode (Vega-style). Nanobot 0.4.2
+# has NO inline-query support (no InlineQuery/inline_query/answer_inline
+# anywhere in channels/telegram/ or agent/) — so the channel gets an
+# InlineQueryHandler, "inline_query" joins allowed_updates (otherwise the
+# updater never delivers inline queries), and the handler answers via
+# pega_ctl inline-answer (admin-only, silent for strangers).
+_RUNTIME_INLINE_TELEGRAM_IMPORT_ANCHOR = """from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    MessageEntity,
+    ReactionTypeEmoji,
+    ReplyParameters,
+    Update,
+    User,
+)"""
+
+_RUNTIME_INLINE_TELEGRAM_IMPORT_REPLACEMENT = """from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InlineQueryResultArticle,
+    InputTextMessageContent,
+    Message,
+    MessageEntity,
+    ReactionTypeEmoji,
+    ReplyParameters,
+    Update,
+    User,
+)"""
+
+_RUNTIME_INLINE_EXT_IMPORT_ANCHOR = """from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters"""
+
+_RUNTIME_INLINE_EXT_IMPORT_REPLACEMENT = """from telegram.ext import Application, CallbackQueryHandler, ContextTypes, InlineQueryHandler, MessageHandler, filters"""
+
+_RUNTIME_INLINE_HANDLERS_ANCHOR = """        if self.config.inline_keyboards:
+            self._app.add_handler(CallbackQueryHandler(self._on_callback_query))
+            allowed_updates = ["message", "callback_query"]
+            self.logger.debug("inline keyboards enabled")
+        else:
+            allowed_updates = ["message"]"""
+
+_RUNTIME_INLINE_HANDLERS_REPLACEMENT = """        if self.config.inline_keyboards:
+            self._app.add_handler(CallbackQueryHandler(self._on_callback_query))
+            allowed_updates = ["message", "callback_query", "inline_query"]
+            self.logger.debug("inline keyboards enabled")
+        else:
+            allowed_updates = ["message", "inline_query"]
+
+        # PEGA round 9: Telegram inline mode (Vega-style). Registered
+        # unconditionally — the handler itself authorizes via pega_ctl,
+        # and if the owner never enables inline in @BotFather, Telegram
+        # simply never delivers inline queries.
+        self._app.add_handler(InlineQueryHandler(self._on_inline_query))"""
+
+_RUNTIME_INLINE_METHODS_ANCHOR = """    async def _on_callback_query(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:"""
+
+_RUNTIME_INLINE_METHODS_REPLACEMENT = """    # -- PEGA (round 9): Telegram inline mode (Vega-style) -----------------
+    # Typing "@Pega_aiBot <question>" in ANY 1:1 chat surfaces an inline
+    # result that answers right there. Authorization is the admin list
+    # (main admin + designated admins) via pega_ctl inline-answer; a
+    # stranger gets NO results at all (silent — no "not authorized" card,
+    # so nothing leaks). The answer is a one-shot chat-completions call
+    # through the configured provider (pega_ctl), NOT the agent loop —
+    # inline queries have no chat/session for a turn, and the answer must
+    # arrive within seconds. Inline mode itself must be enabled by the
+    # owner in @BotFather (/setinline); without it Telegram never
+    # delivers inline queries.
+
+    async def _on_inline_query(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = getattr(update, "inline_query", None)
+        if query is None or query.from_user is None:
+            return
+        user_id = int(query.from_user.id)
+        text = (query.query or "").strip()
+        result = await self._pega_run(
+            ["inline-answer", "--user-id", str(user_id), "--text", text],
+            timeout=40.0,
+        )
+        results = self._pega_inline_results(result, text)
+        try:
+            await query.answer(results, cache_time=0, is_personal=True)
+        except Exception as exc:  # noqa: BLE001 - inline answer must never crash ingress
+            self.logger.debug("inline answer failed: {}", exc)
+
+    @staticmethod
+    def _pega_inline_results(result: dict[str, Any] | None, text: str) -> list:
+        \"\"\"Build the InlineQueryResultArticle list for an inline-answer verdict.\"\"\"
+        if result is None or not result.get("allowed", False):
+            # pega_ctl unavailable OR unauthorized user: NO results (silent).
+            return []
+        if result.get("hint"):
+            body = str(result.get("reply") or "")
+            return [InlineQueryResultArticle(
+                id="pega-hint",
+                title="پگا — سوال بپرس",
+                description="Ask Pega anything",
+                input_message_content=InputTextMessageContent(body),
+            )]
+        if result.get("ok") and result.get("answer"):
+            answer = str(result["answer"])[:3500]
+            title = (answer.split("\\n", 1)[0].strip() or "پگا")[:60]
+            return [InlineQueryResultArticle(
+                id="pega-answer",
+                title=title,
+                description=answer[:100],
+                input_message_content=InputTextMessageContent(answer),
+            )]
+        # no_model / provider_error / bad_key: one short article with the
+        # (authorized-only) explanation pega_ctl already prepared.
+        body = str(result.get("reply") or "")
+        if not body:
+            body = "الان نتونستم جواب بدم — یه لحظه دیگه دوباره امتحان کن."
+        return [InlineQueryResultArticle(
+            id="pega-note",
+            title="پگا",
+            description=body[:100],
+            input_message_content=InputTextMessageContent(body),
+        )]
+
+    async def _on_callback_query(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:"""
+
 _OPENAI_COMPAT_ERROR_ANCHOR = """        msg = f"Error: {body_text.strip()[:500]}" if body_text.strip() else f"Error calling LLM: {e}\""""
 
 _OPENAI_COMPAT_ERROR_REPLACEMENT = """        # PEGA round 4: never dump the raw provider error body into the
@@ -1253,6 +1380,13 @@ def main() -> int:
     results.append(_apply(rt, _RUNTIME_STREAM_END_EXTRA_ANCHOR, _RUNTIME_STREAM_END_EXTRA_REPLACEMENT, "stream-end extra chunks pass reply_params"))
     results.append(_apply(rt, _RUNTIME_STREAM_RICH_ANCHOR, _RUNTIME_STREAM_RICH_REPLACEMENT, "stream rich persist accepts reply_params"))
     results.append(_apply(rt, _RUNTIME_STREAM_RICH_PERSIST_ANCHOR, _RUNTIME_STREAM_RICH_PERSIST_REPLACEMENT, "stream-end rich persist passes reply_params"))
+    # Round 9: Telegram inline mode (Vega-style) — nanobot has no
+    # InlineQueryHandler at all, so the channel gets one, "inline_query"
+    # joins allowed_updates, and the handler answers via pega_ctl.
+    results.append(_apply(rt, _RUNTIME_INLINE_TELEGRAM_IMPORT_ANCHOR, _RUNTIME_INLINE_TELEGRAM_IMPORT_REPLACEMENT, "telegram imports + InlineQueryResultArticle/InputTextMessageContent"))
+    results.append(_apply(rt, _RUNTIME_INLINE_EXT_IMPORT_ANCHOR, _RUNTIME_INLINE_EXT_IMPORT_REPLACEMENT, "telegram.ext imports + InlineQueryHandler"))
+    results.append(_apply(rt, _RUNTIME_INLINE_HANDLERS_ANCHOR, _RUNTIME_INLINE_HANDLERS_REPLACEMENT, "inline query handler registered + allowed_updates"))
+    results.append(_apply(rt, _RUNTIME_INLINE_METHODS_ANCHOR, _RUNTIME_INLINE_METHODS_REPLACEMENT, "inline mode handlers (_on_inline_query + _pega_inline_results)"))
 
     # 3. Command registration + help + status.
     bi = base / "command" / "builtin.py"
