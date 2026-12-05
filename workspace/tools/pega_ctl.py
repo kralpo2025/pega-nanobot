@@ -139,6 +139,7 @@ def _default_state() -> dict:
         "group_memory": {},            # chat_id(str) -> [{ts, user_id, username, text}]
         "group_topics": {},            # chat_id(str) -> {word: count}
         "bot": {},                     # cached getMe: {id, username}
+        "guest_history": {},           # user_id(str) -> [{role, content}] last 8 turns (guest mode continuity)
     }
 
 
@@ -1756,17 +1757,31 @@ def _active_model_entry(state: dict) -> tuple[str | None, dict | None]:
 
 def _chat_completions_answer(
     base_url: str, api_key: str, model_id: str, question: str, lang: str,
-    timeout: float = 25.0,
+    timeout: float = 25.0, history: list | None = None,
 ) -> tuple[bool, str]:
     """One-shot short answer from the configured provider.
 
     Same chat/completions shape as the wizard's live test, but with a real
     question and a short Pega system prompt. Returns (ok, answer-or-detail).
+    ``history`` (optional) is a list of {"role": "user"|"assistant",
+    "content": ...} turns, inserted between the system prompt and the new
+    question — used by guest mode so a reply-to-Pega continues the chat.
     """
     import httpx
 
     url = base_url.rstrip("/") + "/chat/completions"
     system = INLINE_SYSTEM_FA if lang == "fa" else INLINE_SYSTEM_EN
+    messages: list[dict] = [{"role": "system", "content": system}]
+    for turn in (history or []):
+        if (
+            isinstance(turn, dict)
+            and turn.get("role") in ("user", "assistant")
+            and turn.get("content")
+        ):
+            messages.append(
+                {"role": turn["role"], "content": str(turn["content"])[:2000]}
+            )
+    messages.append({"role": "user", "content": question})
     try:
         with httpx.Client(timeout=timeout) as client:
             resp = client.post(
@@ -1777,10 +1792,7 @@ def _chat_completions_answer(
                 },
                 json={
                     "model": model_id,
-                    "messages": [
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": question},
-                    ],
+                    "messages": messages,
                     "max_tokens": 600,
                 },
             )
@@ -1862,6 +1874,119 @@ def cmd_inline_answer(args: argparse.Namespace) -> int:
             ensure_ascii=False,
         ))
         return 0
+    print(json.dumps(
+        {"ok": True, "allowed": True, "answer": answer, "language": lang},
+        ensure_ascii=False,
+    ))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Round 10 (2026-12-05): Telegram Guest Mode (Bot API 10.0) — the
+# Vega-style behavior. An @mention in a chat the bot is NOT a member of
+# arrives as Update.guest_message: the bot posts ONE reply AS ITSELF in
+# that chat (answerGuestQuery). This is NOT inline mode: inline results
+# are sent BY THE USER marked "via @bot"; guest replies are posted BY
+# THE BOT as incoming messages. Authorization is the same admin list as
+# inline (main admin + designated admins); the group allowlist does NOT
+# apply to guest mode — guest is per-USER authorization only.
+# ---------------------------------------------------------------------------
+
+GUEST_HISTORY_MAX_TURNS = 8
+
+# Onboarding article for a bare "@Pega_aiBot" mention (no question, no
+# reply-to). Bilingual on purpose: with no question text there is no
+# language signal to detect, and this matches the round-9 inline hint.
+# Short, Pega's voice, no "nanobot" word; @ProxyArc fits here because
+# the intro is exactly "what Pega is / where it is from".
+GUEST_ONBOARD = (
+    "سلام! من پگام، ساخته‌ی کرال 👋\n"
+    "سوالت رو بعد از @Pega_aiBot بنویس تا همینجا جواب بدم. می‌تونی روی پیام "
+    "کسی ریپلای بزنی و @Pega_aiBot رو بنویسی تا به همون پیام جواب بدم، یا روی "
+    "جوابم ریپلای بزنی تا گفتگو ادامه پیدا کنه. من از کانال @ProxyArc اومدم.\n"
+    "Hi! I'm Pega, built by Kral 👋\n"
+    "Write your question after @Pega_aiBot and I'll answer right here. "
+    "Reply to someone's message with @Pega_aiBot to get an answer to that "
+    "message, or reply to my answer to keep chatting. "
+    "I'm from Kral's channel @ProxyArc."
+)
+
+
+def _strip_guest_mention(text: str, bot_username: str) -> str:
+    """Remove the @BotUsername mention from a guest message's text."""
+    if bot_username:
+        text = re.sub(
+            rf"@{re.escape(bot_username)}\b", " ", text, flags=re.IGNORECASE
+        )
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def cmd_guest_answer(args: argparse.Namespace) -> int:
+    state = load_state()
+    user_id = int(args.user_id)
+    if not _is_inline_allowed(state, user_id):
+        # Same admin list as inline mode — no reply text at all, so the
+        # channel makes NO answerGuestQuery call (silent, nothing appears
+        # in the chat, nothing leaks to strangers).
+        print(json.dumps(
+            {"ok": False, "allowed": False, "error": "not_allowed"},
+            ensure_ascii=False,
+        ))
+        return 0
+    bot_name = state.get("bot", {}).get("username") or "Pega_aiBot"
+    text = _strip_guest_mention(args.text or "", bot_name)
+    reply_to = (args.reply_to_text or "").strip()
+    # The replied-to message is the question when the mention itself
+    # carries no question (Vega's "reply and write @Pega_aiBot" flow);
+    # otherwise it is extra context for the question.
+    question = f"{text}\n\n{reply_to}" if (text and reply_to) else (text or reply_to)
+    lang = detect_lang(question)
+    if not question:
+        # Bare "@Pega_aiBot": the onboarding article.
+        print(json.dumps(
+            {"ok": True, "allowed": True, "hint": True, "reply": GUEST_ONBOARD,
+             "language": lang},
+            ensure_ascii=False,
+        ))
+        return 0
+    _name, entry = _active_model_entry(state)
+    if entry is None:
+        print(json.dumps(
+            {"ok": False, "allowed": True, "error": "no_model",
+             "reply": INLINE_NO_MODEL[lang], "language": lang},
+            ensure_ascii=False,
+        ))
+        return 0
+    try:
+        api_key = decrypt_secret(entry["key_enc"])
+    except Exception:  # noqa: BLE001 - a corrupt key must not crash guest mode
+        print(json.dumps(
+            {"ok": False, "allowed": True, "error": "bad_key",
+             "reply": INLINE_TRY_AGAIN[lang], "language": lang},
+            ensure_ascii=False,
+        ))
+        return 0
+    history = state.get("guest_history", {}).get(str(user_id), [])
+    ok, answer = _chat_completions_answer(
+        entry["base_url"], api_key, entry["model_id"], question, lang,
+        history=history,
+    )
+    if not ok:
+        print(json.dumps(
+            {"ok": False, "allowed": True, "error": "provider_error",
+             "reply": INLINE_TRY_AGAIN[lang], "language": lang},
+            ensure_ascii=False,
+        ))
+        return 0
+    # Continuity: keep the last 8 turns per caller, server-side, so
+    # replying to Pega's answer continues the conversation. Each mention
+    # is a fresh query from Telegram with no history of its own.
+    history = (history + [
+        {"role": "user", "content": question},
+        {"role": "assistant", "content": answer},
+    ])[-GUEST_HISTORY_MAX_TURNS:]
+    state.setdefault("guest_history", {})[str(user_id)] = history
+    save_state(state)
     print(json.dumps(
         {"ok": True, "allowed": True, "answer": answer, "language": lang},
         ensure_ascii=False,
@@ -1976,6 +2101,12 @@ def build_parser() -> argparse.ArgumentParser:
     ia.add_argument("--user-id", required=True)
     ia.add_argument("--text", default="")
     ia.set_defaults(func=cmd_inline_answer)
+
+    ga = sub.add_parser("guest-answer", help="answer one guest-mode mention (authorized users only)")
+    ga.add_argument("--user-id", required=True)
+    ga.add_argument("--text", default="")
+    ga.add_argument("--reply-to-text", default="")
+    ga.set_defaults(func=cmd_guest_answer)
 
     sc = sub.add_parser("sync-config", help="merge the state model registry into config.json")
     sc.set_defaults(func=cmd_sync_config)
