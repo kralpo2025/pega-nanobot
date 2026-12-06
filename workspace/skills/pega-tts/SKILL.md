@@ -27,7 +27,15 @@ Telegram channel sends it as a voice note (`send_voice`).
 ## Rules
 
 - Voice answers are **short**: 1–2 sentences. Long text belongs in text.
-- Match the caller's language: Persian → `fa`, English → `en`.
+- Match the caller's language: Persian → `fa`, English → `en`. **The
+  script auto-detects the language from the text itself** (Persian chars
+  → a Persian voice, Latin letters → an English voice), so pass `--lang`
+  from the caller's language and the text decides — a Persian voice must
+  never read English text, or vice versa (2026-12-06: "فارسی رو درست
+  نمیتونه حرف بزنه").
+- Send the voice with the `message` tool's **media** field — and send
+  NOTHING else with it: no caption text beyond a one-line label, no
+  "voice sent" confirmation afterwards. The voice IS the answer.
 - If both engines fail, fall back to a **text** answer and say honestly
   that voice is not working right now — never claim you sent a voice
   message you did not send.
