@@ -23,6 +23,16 @@ python3 tools/pega_ctl.py gate --chat-id <chat_id> \
 <the full message text on stdin>
 ```
 
+The gate answers with JSON `{"action": ..., "language": ..., "reply_in": ...}`.
+**`reply_in` is a hard rule, not a hint:** it names the language of the
+triggering message in words ("answer IN PERSIAN: every word, every caption,
+every confirmation"). A bare `"language": "fa"` key was ignored before
+(2026-12-06: Persian questions answered in English) — the sentence is there
+so it cannot be missed. **Never narrate the gate itself** — never write
+"Gate allows", "let me…", or any work commentary. The channel drops
+narration, but you must not produce it in the first place. One reply per
+trigger: the final answer only.
+
 ## Gate actions — obey exactly
 
 | action | do this |
