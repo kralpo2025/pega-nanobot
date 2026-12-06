@@ -187,7 +187,15 @@ class _FakeBot:
 
 
 class StreamReplyCase(unittest.TestCase):
-    """Drive the round-8-patched telegram runtime with a fake Bot API."""
+    """Drive the round-8-patched telegram runtime with a fake Bot API.
+
+    Round 11 changed the TIMING (not the invariant): nothing is sent
+    while streaming — the first streamed message is created only at the
+    final stream end — but it still carries reply_parameters quoting the
+    trigger message (message_id 55 in groups, 77 in PV). The setup
+    therefore also applies the round-4 sanitizer (the round-11 helpers
+    anchor on it) and the round-11 delay/end pairs.
+    """
 
     @classmethod
     def setUpClass(cls):
@@ -197,7 +205,17 @@ class StreamReplyCase(unittest.TestCase):
             VENV_NANOBOT / "channels" / "telegram" / "runtime.py", cls._rt_path
         )
         patch = _load_patch()
+        # The .venv copy is round-2-patched: migrate its gate helpers to
+        # the current text first — the round-4 sanitizer anchors on the
+        # helpers' _pega_run_wizard tail, which the round-2 text lacks.
+        patch._apply(cls._rt_path, patch._RUNTIME_HELPERS_ANCHOR,
+                     patch._RUNTIME_HELPERS_REPLACEMENT, "pega gate helpers",
+                     legacy_replacement=patch._RUNTIME_HELPERS_R2)
         for anchor, repl, what in (
+            # Round 4 sanitizer (round-11 helpers anchor on its tail).
+            (patch._RUNTIME_SANITIZER_ANCHOR,
+             patch._RUNTIME_SANITIZER_REPLACEMENT,
+             "Pega outbound sanitizer"),
             (patch._RUNTIME_STREAM_REPLY_HEAD_ANCHOR,
              patch._RUNTIME_STREAM_REPLY_HEAD_REPLACEMENT,
              "send_delta: build reply_params"),
@@ -219,6 +237,16 @@ class StreamReplyCase(unittest.TestCase):
             (patch._RUNTIME_STREAM_RICH_PERSIST_ANCHOR,
              patch._RUNTIME_STREAM_RICH_PERSIST_REPLACEMENT,
              "stream-end rich persist"),
+            # Round 11: delay creation + one final message.
+            (patch._RUNTIME_R11_HELPERS_ANCHOR,
+             patch._RUNTIME_R11_HELPERS_REPLACEMENT,
+             "round-11 helpers"),
+            (patch._RUNTIME_R11_STREAM_DELAY_ANCHOR,
+             patch._RUNTIME_R11_STREAM_DELAY_REPLACEMENT,
+             "send_delta: no message while streaming"),
+            (patch._RUNTIME_R11_STREAM_END_ANCHOR,
+             patch._RUNTIME_R11_STREAM_END_REPLACEMENT,
+             "send_delta: one final message"),
         ):
             patch._apply(cls._rt_path, anchor, repl, what)
         spec = importlib.util.spec_from_file_location(
@@ -258,23 +286,26 @@ class StreamReplyCase(unittest.TestCase):
     def test_group_streamed_answer_is_a_reply(self):
         # The live bug: "پگا جواب بده کارت دارم" was answered as a plain
         # message. The first streamed message must quote the trigger.
+        # Round 11: nothing is sent while streaming — the message is
+        # created only at the final stream end, and it still quotes the
+        # trigger (the round-8 invariant, new timing).
         channel, bot = self._channel(reply_to_message=True)
         meta = {"message_id": 55, "is_group": True}
         asyncio.run(channel.send_delta(
             "-100222", "بله کرال، اینجام! بگو چه خبره", meta, stream_id="s1",
         ))
-        self.assertEqual(len(bot.sent), 1)
-        params = bot.sent[0]["reply_parameters"]
-        self.assertIsNotNone(params, "streamed group answer has no reply_parameters")
-        self.assertEqual(params.message_id, 55)
-        # Stream end finalizes by editing the created message, not by
-        # sending a second one.
+        self.assertEqual(len(bot.sent), 0, "round 11: nothing sent while streaming")
+        self.assertEqual(len(bot.edited), 0)
+        # Stream end creates exactly one message (no edit — nothing
+        # existed to edit).
         asyncio.run(channel.send_delta(
             "-100222", "", meta, stream_id="s1", stream_end=True,
         ))
         self.assertEqual(len(bot.sent), 1)
-        self.assertEqual(len(bot.edited), 1)
-        self.assertEqual(bot.edited[0]["message_id"], bot.sent[0]["message_id"])
+        params = bot.sent[0]["reply_parameters"]
+        self.assertIsNotNone(params, "streamed group answer has no reply_parameters")
+        self.assertEqual(params.message_id, 55)
+        self.assertEqual(len(bot.edited), 0)
 
     def test_group_stream_without_reply_config_sends_no_reply(self):
         channel, bot = self._channel(reply_to_message=False)
@@ -282,18 +313,26 @@ class StreamReplyCase(unittest.TestCase):
         asyncio.run(channel.send_delta(
             "-100222", "بله کرال، اینجام! بگو چه خبره", meta, stream_id="s1",
         ))
+        self.assertEqual(len(bot.sent), 0, "round 11: nothing sent while streaming")
+        asyncio.run(channel.send_delta(
+            "-100222", "", meta, stream_id="s1", stream_end=True,
+        ))
         self.assertEqual(len(bot.sent), 1)
         self.assertIsNone(bot.sent[0]["reply_parameters"])
 
     def test_private_rich_stream_persist_is_a_reply(self):
         # Private chats stream via rich drafts; the persisted rich message
-        # must quote the trigger too.
+        # must quote the trigger too. Round 11: no draft is created while
+        # streaming — the rich message is persisted only at stream end.
         channel, bot = self._channel(reply_to_message=True)
         meta = {"message_id": 77, "is_group": False}
         asyncio.run(channel.send_delta(
             "7419222963", "سلام کرال!", meta, stream_id="s2",
         ))
-        self.assertEqual(bot.api_calls[0]["method"], "sendRichMessageDraft")
+        self.assertEqual(
+            [c for c in bot.api_calls if c["method"] == "sendRichMessageDraft"],
+            [], "round 11: no rich draft while streaming",
+        )
         asyncio.run(channel.send_delta(
             "7419222963", "", meta, stream_id="s2", stream_end=True,
         ))

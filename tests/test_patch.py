@@ -98,6 +98,18 @@ class PatchCase(unittest.TestCase):
             # "guest_message" entries instead.
             ("channels/telegram/runtime.py", self.P._RUNTIME_GUEST_REGISTER_ANCHOR),
             ("channels/telegram/runtime.py", self.P._RUNTIME_GUEST_METHODS_ANCHOR),
+            # Round 11: the pristine anchors (no earlier step touched
+            # send()'s head, the media loop, the converter, _strip_md_
+            # block or the splitter tail). The helpers, send-route,
+            # stream-delay, stream-end and legacy-tail anchors are
+            # POST-round-4/8 text, so they are NOT checked here — the
+            # patch-apply tests below verify the markers instead.
+            ("channels/telegram/runtime.py", self.P._RUNTIME_R11_SEND_HEAD_ANCHOR),
+            ("channels/telegram/runtime.py", self.P._RUNTIME_R11_MEDIA_CAPTION_ANCHOR),
+            ("channels/telegram/runtime.py", self.P._RUNTIME_R11_BQ_CONVERTER_ANCHOR),
+            ("channels/telegram/runtime.py", self.P._RUNTIME_R11_BQ_RESTORE_ANCHOR),
+            ("channels/telegram/runtime.py", self.P._RUNTIME_R11_STRIP_MD_ANCHOR),
+            ("channels/telegram/runtime.py", self.P._RUNTIME_R11_SPLIT_MD_ANCHOR),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             base = self._copy_pkg(tmp)
@@ -204,6 +216,20 @@ class PatchCase(unittest.TestCase):
             '"guest_message"',
             'allowed_updates = ["message", "callback_query", "inline_query", "guest_message"]',
             'allowed_updates = ["message", "inline_query", "guest_message"]',
+            # Round 11: one reply per trigger, real collapsibles.
+            "PEGA round 11",
+            "_pega_is_narration_or_confirmation",
+            "_pega_strip_empty_tables",
+            "_pega_balance_blockquotes",
+            "_pega_turn_state",
+            "_pega_flush_pending_texts",
+            "_pega_media_caption",
+            "pega: dropping progress event, never a chat message",
+            "pega: holding message-tool text for turn end",
+            "pega: dropping intermediate stream segment",
+            "pega: dropping confirmation-only final text after media",
+            "no Telegram message is created while the",
+            '"<blockquote expandable>"',
         ):
             self.assertIn(marker, rt)
         # The guest handler must be registered FIRST — a guest update's
@@ -223,6 +249,10 @@ class PatchCase(unittest.TestCase):
             "_pega_sanitize_outbound",
             "_on_inline_query", "_pega_inline_results",
             "_on_guest_message", "_pega_guest_result",
+            # Round 11 helpers.
+            "_pega_is_narration_or_confirmation", "_pega_strip_empty_tables",
+            "_pega_balance_blockquotes", "_pega_turn_state",
+            "_pega_flush_pending_texts", "_pega_media_caption",
         ):
             # "def NAME(" counts async defs too ("async def NAME(" contains
             # it); the trailing "(" keeps _pega_run apart from _pega_run_*.
