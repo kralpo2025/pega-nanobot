@@ -434,7 +434,27 @@ def cmd_gate(args: argparse.Namespace) -> int:
     bot_username = bot.get("username", "")
 
     def out(action: str, **kw) -> int:
-        payload = {"action": action, "language": detect_lang(text)}
+        lang = detect_lang(text)
+        payload = {"action": action, "language": lang}
+        # PEGA round 11: the agent reads this JSON as the gate result and
+        # still answered Persian questions in English — a bare "language"
+        # key is too easy to ignore. Spell the rule out in words, in the
+        # same payload, so it cannot drift: the answer (every word, every
+        # caption, every confirmation) is IN the language of the
+        # triggering message. Never narrate the gate itself ("Gate
+        # allows", "Let me …") — the channel drops narration, but the
+        # model must not produce it in the first place.
+        if lang == "fa":
+            payload["reply_in"] = (
+                "Persian (فارسی) — answer IN PERSIAN: every word, every "
+                "caption, every confirmation. Never answer a Persian "
+                "message in English. Never narrate your work."
+            )
+        else:
+            payload["reply_in"] = (
+                "English — answer IN ENGLISH: every word, every caption, "
+                "every confirmation. Never narrate your work."
+            )
         payload.update(kw)
         print(json.dumps(payload, ensure_ascii=False))
         return 0

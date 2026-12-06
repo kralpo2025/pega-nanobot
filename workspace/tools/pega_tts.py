@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import re
 import struct
 import subprocess
 import sys
@@ -30,6 +31,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 VOICES = {"fa": ("Aoede", "fa-IR-DilaraNeural"), "en": ("Charon", "en-US-AriaNeural")}
 GEMINI_MODEL = "gemini-2.5-flash-preview-tts"
+
+
+def detect_text_lang(text: str, fallback: str = "fa") -> str:
+    """Language of the text itself (Persian/Arabic script -> fa).
+
+    The caller passes --lang from the turn's language, but a turn can
+    drift (a Persian question answered in English, or an English script
+    written for a Persian voice). The script of the actual text is the
+    truth: Persian chars -> a Persian voice, Latin letters -> an English
+    voice. A Persian voice reading English sounds broken, and vice
+    versa — this is what the user reported (2026-12-06: "فارسی رو درست
+    نمیتونه حرف بزنه"). Text with neither script falls back to the
+    caller's --lang.
+    """
+    if re.search(r"[\u0600-\u06FF]", text or ""):
+        return "fa"
+    if re.search(r"[A-Za-z]", text or ""):
+        return "en"
+    return fallback
 
 
 def _gemini_key() -> str | None:
@@ -140,10 +160,15 @@ def main() -> int:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    result = _gemini_tts(args.text, args.lang, out_dir)
+    # PEGA round 11: the voice follows the TEXT's script, not the
+    # caller's --lang — a Persian script read by an English voice (or
+    # vice versa) is what sounded broken to the user.
+    lang = detect_text_lang(args.text, args.lang)
+
+    result = _gemini_tts(args.text, lang, out_dir)
     engine = "gemini"
     if result is None:
-        result = _edge_tts(args.text, args.lang, out_dir)
+        result = _edge_tts(args.text, lang, out_dir)
         engine = "edge-tts"
     if result is None:
         print(json.dumps({"ok": False, "error": "both Gemini TTS and edge-tts failed"},
