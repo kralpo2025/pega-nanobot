@@ -20,7 +20,7 @@ Pega needs, proven by reading the installed package:
   ReplyParameters — so answers arrive as plain messages with no
   reply-quote even though config.reply_to_message is true (round 8).
 
-So the patch does five things, all in nanobot's own mechanisms:
+So the patch does six things, all in nanobot's own mechanisms:
 
 1. Registers ``/pegamodel`` in the command router (via a handler module
    shipped next to this script) and lets the Telegram channel forward it.
@@ -41,6 +41,14 @@ So the patch does five things, all in nanobot's own mechanisms:
    InlineQueryHandler at all, so the channel registers one and
    "inline_query" joins allowed_updates; the handler answers via
    pega_ctl inline-answer (admin-only, silent for strangers).
+6. One reply per trigger (round 11): no Telegram message is created
+   while a stream is running, intermediate stream segments (tool-call
+   narration such as "Let me pull concrete headlines.") are discarded,
+   only the final segment creates exactly one message; send() drops
+   progress events, holds message-tool texts and sends media with its
+   text as caption; narration/confirmation patterns and empty tables
+   are stripped channel-side; <blockquote expandable> survives the
+   converter, the splitter and the legacy tail as real HTML.
 
 Run from the Dockerfile AFTER ``pip install nanobot-ai==0.4.2`` (and
 re-runnable locally against a venv). Version-pinned and anchor-checked:
@@ -1461,6 +1469,770 @@ _WATCHER_REPLACEMENT = """async def watch_config_file(config_path: Path, on_chan
             on_change()"""
 
 # ---------------------------------------------------------------------------
+# Round 11 (2026-12-06) — one reply per trigger, Persian that stays Persian,
+# real tables, real collapsibles, full rich palette
+# ---------------------------------------------------------------------------
+# Live test in kralop (2026-12-06 ~15:50): the user asked «پگا تو ویس
+# اخرین اخبار ایران و جهان رو بگو» and Pega posted 8–9 separate reply
+# messages for that ONE question: "Gate allows. Let me get the latest
+# news." / "Let me pull concrete headlines." / "Let me grab concrete
+# recent headlines from a couple of sources." / "I have enough current
+# news. Let me generate the voice message." / the 00:30 voice / a caption
+# / "The voice message with today's Iran & world news has been sent to
+# the group." Only the voice was needed. Four more defects in the same
+# test: the narration was in ENGLISH although he asked in Persian (and
+# the Persian TTS was wrong); rich tables came out as EMPTY <pre> grids
+# (borders only, no data); a long story was sent as plain long text, and
+# a later attempt showed the literal strings "<blockquote expandable>"
+# and "</blockquote>" VISIBLE in the message; and the rich palette was
+# barely used.
+#
+# Root causes, each proven by reading the installed package:
+#
+# 1. THE 8–9 MESSAGES. The agent's text streams via AgentProgressHook
+#    .on_stream -> StreamDeltaEvent -> TelegramChannel.send_delta. At
+#    each tool-call boundary runner.py:553 calls hook.on_stream_end
+#    (context, resuming=True); at the terminal response runner.py:830
+#    calls it with resuming=should_continue. manager.py _send_stream_
+#    event forwards resuming/merge_next to send_delta — but send_delta's
+#    resuming parameter was UNUSED in its body. At every stream end with
+#    merge_next=False, send_delta finalized the buffer (edited/created
+#    the message) and popped it, so the NEXT text segment started a
+#    brand-new _StreamBuf -> _start_legacy_stream created a NEW Telegram
+#    message. Each "Let me…" narration segment (text before a tool call)
+#    therefore became its own reply. The voice + caption + "has been
+#    sent" confirmation are message-tool calls: MessageTool.execute sends
+#    one OutboundMessage per call via bus.publish_outbound -> send();
+#    and send() sends media FIRST (send_voice) and then msg.content as a
+#    SEPARATE message — so one message-tool call with media+content
+#    produces TWO Telegram messages. ProgressEvents (the "Let me…"
+#    thoughts) also reach send() as visible text.
+#    Fix (channel-side, not prompt-only): no Telegram message is created
+#    while a stream is running; at an intermediate stream end
+#    (resuming=True) the segment is DISCARDED; only the final end
+#    (resuming=False) creates exactly ONE message. send() drops every
+#    ProgressEvent; message-tool texts are HELD in a per-chat pending
+#    buffer and only sent (the last one) if the turn ends with no final
+#    streamed message; media-bearing message-tool calls send the media
+#    with the text as caption and never a second text message; wizard
+#    replies (render_as == "text") go through unchanged. Narration and
+#    confirmation patterns ("Gate allows", "Let me …", "has been sent",
+#    "فرستاده شد", "ارسال شد", "انجام شد") are dropped by a helper the
+#    LLM cannot bypass.
+#
+# 2. ENGLISH + BROKEN PERSIAN. The gate already returns
+#    {"language": "fa"} but the agent reads that JSON as a gate result
+#    and ignores the bare key; the narration still came out English.
+#    pega_ctl now also returns a "reply_in" sentence spelling the rule
+#    out in words. The TTS path (pega_tts.py) picked its voice from the
+#    --lang flag, which followed the turn's (English) language — so a
+#    Persian question answered in English got an English voice. The TTS
+#    now auto-detects the script of the text itself (Persian chars ->
+#    fa-IR-DilaraNeural / Gemini Aoede), regardless of the flag.
+#
+# 3. EMPTY TABLES. The model emitted <pre> skeletons with only borders
+#    because it had no data (no search call, or nothing returned) and
+#    fabricated an empty grid. Fix: the pega-rich skill forbids empty
+#    tables (fetch data first or say plainly you don't have it), and a
+#    channel-side validator (_pega_strip_empty_tables) removes any
+#    table with no letters/digits at all before sending.
+#
+# 4. VISIBLE <blockquote> TAGS. _markdown_to_telegram_html strips
+#    markdown ">" quotes to plain text and then _escape_telegram_html
+#    escapes ALL < and > — a model-emitted <blockquote expandable>
+#    becomes visible literal "&lt;blockquote expandable&gt;". And
+#    _start_legacy_stream's tail is sent as send_message(text=
+#    _strip_md_block(tail)) with NO parse_mode, so the tags arrive
+#    literally. Fix: the converter parks <blockquote> tags before
+#    escaping and restores them as real HTML after formatting;
+#    _strip_md_block strips them in the plain fallback; _split_telegram
+#    _markdown never splits inside a blockquote (close at the cut,
+#    reopen in the next chunk, mirroring the fenced-code logic); the
+#    legacy tail is sent as HTML with a plain fallback on BadRequest;
+#    unbalanced tags are closed by _pega_balance_blockquotes.
+#
+# 5. FULL PALETTE. workspace/skills/pega-rich/SKILL.md is rewritten to
+#    the composer site's (https://rich.kral.cc.cd/) full capability set
+#    with concrete when-to-use rules.
+
+_RUNTIME_R11_HELPERS_ANCHOR = """        return content
+
+    async def _remove_reaction(self, chat_id: str, message_id: int) -> None:"""
+
+_RUNTIME_R11_HELPERS_REPLACEMENT = """        return content
+
+    # -- PEGA round 11: one reply per trigger ------------------------------
+    # The agent narrates its work ("Gate allows. Let me get the latest
+    # news.", "Let me pull concrete headlines.", "The voice message has
+    # been sent to the group.") and every narration segment becomes its
+    # own Telegram message, because the streaming path finalizes a new
+    # message at each tool-call boundary and the `message` tool sends one
+    # message per call. These helpers are the channel-side guarantee:
+    # intermediate text is dropped, empty tables are stripped, and a
+    # delivery confirmation is never a second message. An LLM slip
+    # cannot bypass them — they run in send()/send_delta, not in a
+    # prompt.
+    _PEGA_NARRATION_RES = (
+        re.compile(r"gate allows", re.IGNORECASE),
+        re.compile(r"\\blet me\\b", re.IGNORECASE),
+    )
+    _PEGA_CONFIRMATION_RES = (
+        re.compile(r"has been sent", re.IGNORECASE),
+        re.compile(r"\\bwas sent\\b", re.IGNORECASE),
+        re.compile(r"فرستاده شد|ارسال شد|انجام شد|فرستادم"),
+    )
+
+    @staticmethod
+    def _pega_is_narration_or_confirmation(text: str) -> bool:
+        \"\"\"True when the whole text is work narration, not an answer.
+
+        "Let me pull concrete headlines." / "Gate allows. Let me get the
+        latest news." / "The voice message … has been sent to the group."
+        are all narration/confirmation — the user asked for the result,
+        not a running commentary. Only short texts count: a real answer
+        is longer than 300 chars, or never matches these patterns.
+        \"\"\"
+        clean = (text or "").strip()
+        if not clean or len(clean) > 300:
+            return False
+        return any(
+            rx.search(clean)
+            for rx in (
+                TelegramChannel._PEGA_NARRATION_RES
+                + TelegramChannel._PEGA_CONFIRMATION_RES
+            )
+        )
+
+    @staticmethod
+    def _pega_strip_empty_tables(content: str) -> str:
+        \"\"\"Drop tables that carry no data — an empty grid is never sent.
+
+        A table is empty when it has no letters or digits at all: only
+        borders, dashes and spaces (the model emits bare <pre> grids or
+        markdown |---|---| skeletons when it has no data). A table WITH
+        data is left untouched.
+        \"\"\"
+        if not content:
+            return content
+        word = re.compile(r"[\\w\\u0600-\\u06FF]")
+
+        def _has_data(block: str) -> bool:
+            return word.search(block) is not None
+
+        def _pre_sub(m: re.Match[str]) -> str:
+            return m.group(0) if _has_data(m.group(1)) else ""
+
+        content = re.sub(r"<pre>(.*?)</pre>", _pre_sub, content, flags=re.DOTALL)
+
+        def _fence_sub(m: re.Match[str]) -> str:
+            return m.group(0) if _has_data(m.group(1)) else ""
+
+        content = re.sub(r"```[^\\n]*\\n(.*?)```", _fence_sub, content, flags=re.DOTALL)
+
+        lines = content.split("\\n")
+        out: list[str] = []
+        i = 0
+        while i < len(lines):
+            if re.match(r"^\\s*\\|.*\\|\\s*$", lines[i]):
+                j = i
+                run: list[str] = []
+                while j < len(lines) and re.match(r"^\\s*\\|.*\\|\\s*$", lines[j]):
+                    run.append(lines[j])
+                    j += 1
+                if _has_data("\\n".join(run)):
+                    out.extend(run)
+                i = j
+            else:
+                out.append(lines[i])
+                i += 1
+        content = "\\n".join(out)
+        content = re.sub(r"\\n{3,}", "\\n\\n", content)
+        # Removing a table must not leave a dangling blank line where
+        # the table was.
+        return content.strip()
+
+    @staticmethod
+    def _pega_balance_blockquotes(content: str) -> str:
+        \"\"\"Balance <blockquote> tags the model left open.
+
+        An unclosed tag makes the whole send fail HTML parsing, and the
+        plain fallback then shows the tags as literal text. Append the
+        missing closers; strip stray closers with no opener.
+        \"\"\"
+        if not content:
+            return content
+        opens = len(re.findall(r"<blockquote( expandable)?>", content))
+        closes = content.count("</blockquote>")
+        if opens > closes:
+            content = content.rstrip() + "</blockquote>" * (opens - closes)
+        elif closes > opens:
+            for _ in range(closes - opens):
+                idx = content.rfind("</blockquote>")
+                content = content[:idx] + content[idx + len("</blockquote>"):]
+        return content
+
+    def _pega_turn_state(self, chat_id: str) -> dict[str, Any]:
+        \"\"\"Per-chat turn state: media delivered + held message-tool texts.
+
+        A turn's message-tool calls are held here until the streamed
+        final message arrives; if no final message comes, the last held
+        text is the safety net so the turn is never silent.
+        \"\"\"
+        turns = getattr(self, "_pega_turns", None)
+        if turns is None:
+            turns = self._pega_turns = {}
+        state = turns.get(chat_id)
+        if state is None:
+            state = turns[chat_id] = {"media_sent": False, "pending_texts": []}
+        return state
+
+    async def _pega_flush_pending_texts(
+        self,
+        chat_id: int,
+        reply_params: ReplyParameters | None,
+        thread_kwargs: dict[str, int] | None,
+    ) -> bool:
+        \"\"\"Send the last held message-tool text, if any is a real answer.
+
+        Called at turn end when no final streamed message was sent, so a
+        turn never vanishes. Narration/confirmation texts are skipped.
+        \"\"\"
+        turn = self._pega_turn_state(str(chat_id))
+        pending = turn.get("pending_texts") or []
+        turn["pending_texts"] = []
+        for text in reversed(pending):
+            if self._pega_is_narration_or_confirmation(text):
+                continue
+            await self._send_text(
+                chat_id, text, reply_params, thread_kwargs=thread_kwargs,
+            )
+            return True
+        return False
+
+    @staticmethod
+    def _pega_media_caption(content: str) -> str | None:
+        \"\"\"Turn a message-tool text into a media caption (HTML, <=1024).
+
+        Returns None when the text is narration/confirmation (a caption
+        that only says the file was sent is noise), empty, or becomes
+        empty after stripping empty tables. The caption is the media's
+        only text — never a second message.
+        \"\"\"
+        text = (content or "").strip()
+        if not text or TelegramChannel._pega_is_narration_or_confirmation(text):
+            return None
+        text = TelegramChannel._pega_strip_empty_tables(text)
+        text = TelegramChannel._pega_balance_blockquotes(text)
+        if not text.strip():
+            return None
+        if len(text) > 900:
+            text = text[:900].rsplit(" ", 1)[0] + "…"
+        html = _markdown_to_telegram_html(text)
+        if len(html) > 1024:
+            html = _escape_telegram_html(text[:900])
+        return html or None
+
+    async def _remove_reaction(self, chat_id: str, message_id: int) -> None:"""
+
+# E1: send() — ProgressEvents (thoughts / "Let me …" narration) are never
+# chat messages. The manager already drops tool hints (sendToolHints is
+# false), but a thought/reasoning ProgressEvent still reaches send() as
+# visible text.
+_RUNTIME_R11_SEND_HEAD_ANCHOR = """        progress_event = msg.event if isinstance(msg.event, ProgressEvent) else None
+
+        if progress_event is None:"""
+
+_RUNTIME_R11_SEND_HEAD_REPLACEMENT = """        progress_event = msg.event if isinstance(msg.event, ProgressEvent) else None
+
+        # PEGA round 11: progress/thought events are never chat messages.
+        # The manager already drops tool hints (sendToolHints is false),
+        # but a thought/reasoning ProgressEvent still reaches send() as
+        # visible text — drop it at this last exit.
+        if progress_event is not None:
+            self.logger.debug("pega: dropping progress event, never a chat message")
+            return
+
+        if progress_event is None:"""
+
+# E2: send() — message-tool calls are HELD, not sent. A message-tool
+# text-only call is intermediate narration in the agent's turn (the real
+# answer comes as the final streamed message); a media call's text
+# becomes the media caption (E3) and nothing more. Wizard/system
+# replies (render_as == "text") go through unchanged.
+_RUNTIME_R11_SEND_ROUTE_ANCHOR = """            if _pega_content is None:
+                self.logger.warning(
+                    "pega: dropping internal outbound text: {}", (msg.content or "")[:300]
+                )
+                return"""
+
+_RUNTIME_R11_SEND_ROUTE_REPLACEMENT = """            if _pega_content is None:
+                self.logger.warning(
+                    "pega: dropping internal outbound text: {}", (msg.content or "")[:300]
+                )
+                return
+            # PEGA round 11: one reply per trigger. A `message`-tool call
+            # is not the answer — the answer is the final streamed
+            # message. Hold text-only calls in the per-chat pending
+            # buffer; they are dropped when the final message arrives,
+            # and only the last one is sent if the turn ends with no
+            # final message (see _pega_flush_pending_texts). A media
+            # call's text already went out as the media caption (below),
+            # so there is nothing more to send. Wizard/system replies
+            # (render_as == "text") are NOT message-tool calls and pass
+            # through unchanged.
+            if msg.metadata.get("render_as") != "text":
+                if msg.media:
+                    self._pega_turn_state(str(chat_id))["media_sent"] = True
+                else:
+                    self._pega_turn_state(str(chat_id))["pending_texts"].append(_pega_content)
+                    self.logger.debug("pega: holding message-tool text for turn end")
+                return"""
+
+# E3: send() — a message-tool media send carries its text as the media
+# caption, not as a second message. (The old code sent the media, then
+# fell through to the content block and sent the text separately.)
+_RUNTIME_R11_MEDIA_CAPTION_ANCHOR = """                media_bytes = Path(media_path).read_bytes()
+                filename = Path(media_path).name
+                send_kwargs = {param: media_bytes, "filename": filename}
+                await self._call_with_retry(
+                    sender,
+                    chat_id=chat_id,
+                    reply_parameters=reply_params,
+                    **thread_kwargs,
+                    **extra,
+                    **send_kwargs,
+                )"""
+
+_RUNTIME_R11_MEDIA_CAPTION_REPLACEMENT = """                media_bytes = Path(media_path).read_bytes()
+                filename = Path(media_path).name
+                send_kwargs = {param: media_bytes, "filename": filename}
+                # PEGA round 11: a message-tool media send carries its
+                # text as the media caption, not as a second message.
+                # Wizard/system replies (render_as == "text") never have
+                # media, so this only fires for agent tool sends.
+                _pega_caption = None
+                if msg.metadata.get("render_as") != "text" and msg.content:
+                    _pega_caption = self._pega_media_caption(msg.content)
+                if _pega_caption:
+                    send_kwargs["caption"] = _pega_caption
+                    send_kwargs["parse_mode"] = "HTML"
+                try:
+                    await self._call_with_retry(
+                        sender,
+                        chat_id=chat_id,
+                        reply_parameters=reply_params,
+                        **thread_kwargs,
+                        **extra,
+                        **send_kwargs,
+                    )
+                except BadRequest:
+                    # A bad caption (e.g. an unbalanced tag) must not
+                    # fail the media itself — resend without a caption.
+                    send_kwargs.pop("caption", None)
+                    send_kwargs.pop("parse_mode", None)
+                    await self._call_with_retry(
+                        sender,
+                        chat_id=chat_id,
+                        reply_parameters=reply_params,
+                        **thread_kwargs,
+                        **extra,
+                        **send_kwargs,
+                    )"""
+
+# D: send_delta — delay creation: no Telegram message is created while
+# the stream is still running. The old code created (and edited) a live
+# message on the first delta, so every intermediate segment became a
+# visible message.
+_RUNTIME_R11_STREAM_DELAY_ANCHOR = """        if buf.message_id is None and buf.draft_id is None:
+            try:
+                if rich_draft_allowed and len(buf.text) <= TELEGRAM_RICH_MAX_LEN:
+                    buf.draft_id = self._new_rich_draft_id()
+                    if not await self._try_send_rich_draft(
+                        int_chat_id,
+                        buf.draft_id,
+                        buf.text,
+                        stream_thread_kwargs,
+                    ):
+                        buf.draft_id = None
+                if buf.draft_id is None:
+                    await self._start_legacy_stream(
+                        int_chat_id, buf, stream_thread_kwargs, reply_params,
+                    )
+                buf.last_edit = now
+            except Exception as e:
+                self.logger.warning("Stream initial send failed: {}", e)
+                raise"""
+
+_RUNTIME_R11_STREAM_DELAY_REPLACEMENT = """        if buf.message_id is None and buf.draft_id is None:
+            # PEGA round 11: no Telegram message is created while the
+            # stream is still running. The old code created (and edited)
+            # a live message on the first delta — so every intermediate
+            # segment (work narration before a tool call) became a
+            # visible message. The text only becomes a message at the
+            # final stream end (below). Just keep the buffer.
+            # (The overflow flush in the else branch is now unreachable:
+            # no message/draft ever exists mid-stream, so a long answer
+            # accumulates in the buffer and is chunked at stream end.)
+            buf.last_edit = now"""
+
+# S: send_delta — stream end: intermediate segments are discarded, the
+# final segment creates exactly ONE message. This replaces the whole
+# post-round-8 stream-end block (rich persist + HTML edit finalization).
+_RUNTIME_R11_STREAM_END_ANCHOR = """        if stream_end:
+            buf = self._stream_bufs.get(chat_id)
+            if not buf or not buf.text or (buf.message_id is None and buf.draft_id is None):
+                return
+            if stream_id is not None and buf.stream_id is not None and buf.stream_id != stream_id:
+                return
+            self._stop_typing(chat_id)
+            if reply_to_message_id := meta.get("message_id"):
+                with suppress(ValueError):
+                    await self._remove_reaction(chat_id, int(reply_to_message_id))
+            thread_kwargs: dict[str, int] = {}
+            if message_thread_id := meta.get("message_thread_id"):
+                thread_kwargs["message_thread_id"] = message_thread_id
+            raw_text = buf.text
+
+            if buf.draft_id is not None:
+                rich_chunks = _split_telegram_markdown(raw_text, TELEGRAM_RICH_MAX_LEN)
+                for index, rich_chunk in enumerate(rich_chunks):
+                    if self._rich_streaming_enabled() and await self._try_send_stream_rich(
+                        int_chat_id, rich_chunk, thread_kwargs, reply_params,
+                    ):
+                        buf.text = "\\n".join(rich_chunks[index + 1:])
+                        continue
+                    legacy_chunks = [
+                        chunk
+                        for remaining in rich_chunks[index:]
+                        for chunk in _split_telegram_markdown(remaining, TELEGRAM_MAX_MESSAGE_LEN)
+                    ]
+                    for legacy_index, legacy_chunk in enumerate(legacy_chunks):
+                        await self._send_text(
+                            int_chat_id, legacy_chunk, thread_kwargs=thread_kwargs,
+                        )
+                        buf.text = "\\n".join(legacy_chunks[legacy_index + 1:])
+                    break
+                self._stream_bufs.pop(chat_id, None)
+                return
+
+            # Group chats and streams that rejected drafts keep the established
+            # HTML/plain finalization path. Native rich drafts are private-only.
+            html_chunks = _split_telegram_markdown_html(raw_text, TELEGRAM_HTML_MAX_LEN)
+            primary_html = html_chunks[0]
+            extra_html_chunks = html_chunks[1:]
+            try:
+                await self._call_with_retry(
+                    app.bot.edit_message_text,
+                    chat_id=int_chat_id, message_id=buf.message_id,
+                    text=primary_html, parse_mode="HTML",
+                )
+            except BadRequest as e:
+                if self._is_not_modified_error(e):
+                    self.logger.debug("Final stream edit already applied for {}", chat_id)
+                    self._stream_bufs.pop(chat_id, None)
+                    return
+                self.logger.debug("Final stream edit failed (HTML), trying plain: {}", e)
+                primary_plain = (
+                    split_message(raw_text, TELEGRAM_MAX_MESSAGE_LEN)[0]
+                    if len(raw_text) > TELEGRAM_MAX_MESSAGE_LEN
+                    else raw_text
+                )
+                try:
+                    await self._call_with_retry(
+                        app.bot.edit_message_text,
+                        chat_id=int_chat_id, message_id=buf.message_id,
+                        text=primary_plain,
+                    )
+                except Exception as e2:
+                    if self._is_not_modified_error(e2):
+                        self.logger.debug("Final stream plain edit already applied for {}", chat_id)
+                    else:
+                        self.logger.warning("Final stream edit failed: {}", e2)
+                        raise
+            for extra_html_chunk in extra_html_chunks:
+                try:
+                    await self._call_with_retry(
+                        app.bot.send_message,
+                        chat_id=int_chat_id, text=extra_html_chunk,
+                        parse_mode="HTML",
+                        reply_parameters=reply_params,
+                        **thread_kwargs,
+                    )
+                except Exception:
+                    await self._send_text(
+                        int_chat_id,
+                        extra_html_chunk,
+                        reply_params,
+                        thread_kwargs=thread_kwargs,
+                    )
+            self._stream_bufs.pop(chat_id, None)
+            return"""
+
+_RUNTIME_R11_STREAM_END_REPLACEMENT = """        if stream_end:
+            # PEGA round 11: one reply per trigger. The old code finalized
+            # the buffered segment into a message at EVERY stream end
+            # with merge_next=False — and the runner calls on_stream_end
+            # with resuming=True at each tool-call boundary (runner.py:
+            # 553), so every "Let me…" narration segment before a tool
+            # call became its own visible reply (8–9 messages for one
+            # question). Now an intermediate end (resuming=True) DISCARDs
+            # the segment (it is work narration, never an answer); only
+            # the FINAL end (resuming=False) creates exactly one message.
+            # Known limitation: the terminal response can also arrive
+            # with resuming=True when injected follow-up messages exist
+            # (runner.py:830) — that segment is discarded too; the
+            # follow-up turn produces the answer. Rare for Pega.
+            buf = self._stream_bufs.get(chat_id)
+            if stream_id is not None and buf is not None and buf.stream_id is not None and buf.stream_id != stream_id:
+                return
+            self._stop_typing(chat_id)
+            if reply_to_message_id := meta.get("message_id"):
+                with suppress(ValueError):
+                    await self._remove_reaction(chat_id, int(reply_to_message_id))
+            thread_kwargs: dict[str, int] = {}
+            if message_thread_id := meta.get("message_thread_id"):
+                thread_kwargs["message_thread_id"] = message_thread_id
+            raw_text = buf.text if buf else ""
+            turn = self._pega_turn_state(chat_id)
+            self._stream_bufs.pop(chat_id, None)
+            if resuming:
+                # Intermediate segment (tool-call boundary): narration
+                # only. Discard it — the agent's real answer comes later.
+                self.logger.debug("pega: dropping intermediate stream segment ({} chars)", len(raw_text))
+                return
+            # Final segment: the turn ends here.
+            raw_text = self._pega_strip_empty_tables(raw_text)
+            raw_text = self._pega_balance_blockquotes(raw_text)
+            if turn.get("media_sent") and self._pega_is_narration_or_confirmation(raw_text):
+                # The media IS the answer (e.g. the voice message); a
+                # "has been sent" confirmation would be a second message.
+                getattr(self, "_pega_turns", {}).pop(chat_id, None)
+                self.logger.debug("pega: dropping confirmation-only final text after media")
+                return
+            if not raw_text.strip():
+                # Nothing left after stripping — fall back to any held
+                # message-tool text so the turn is not silent. The flush
+                # reads the turn state, so the pop must come AFTER it.
+                await self._pega_flush_pending_texts(int_chat_id, reply_params, thread_kwargs)
+                getattr(self, "_pega_turns", {}).pop(chat_id, None)
+                return
+            # The final message exists: held message-tool texts are
+            # intermediate narration and are discarded with the turn.
+            getattr(self, "_pega_turns", {}).pop(chat_id, None)
+            if self._rich_streaming_enabled() and meta.get("is_group") is False:
+                # Private chats: persist via sendRichMessage (native rich
+                # rendering), as before — but now creating the message
+                # instead of editing a live draft.
+                rich_chunks = _split_telegram_markdown(raw_text, TELEGRAM_RICH_MAX_LEN)
+                for index, rich_chunk in enumerate(rich_chunks):
+                    if await self._try_send_stream_rich(
+                        int_chat_id, rich_chunk, thread_kwargs, reply_params,
+                    ):
+                        continue
+                    legacy_chunks = [
+                        chunk
+                        for remaining in rich_chunks[index:]
+                        for chunk in _split_telegram_markdown(remaining, TELEGRAM_MAX_MESSAGE_LEN)
+                    ]
+                    for legacy_chunk in legacy_chunks:
+                        await self._send_text(
+                            int_chat_id, legacy_chunk, reply_params, thread_kwargs=thread_kwargs,
+                        )
+                    break
+                return
+            # Group chats: create ONE message with the final text (the
+            # buffer was never made visible while streaming, so there is
+            # nothing to edit — send fresh). Only the first chunk carries
+            # reply_parameters (round 8 invariant: the answer quotes the
+            # trigger message).
+            html_chunks = _split_telegram_markdown_html(raw_text, TELEGRAM_HTML_MAX_LEN)
+            for index, html_chunk in enumerate(html_chunks):
+                try:
+                    await self._call_with_retry(
+                        app.bot.send_message,
+                        chat_id=int_chat_id, text=html_chunk,
+                        parse_mode="HTML",
+                        reply_parameters=reply_params if index == 0 else None,
+                        **thread_kwargs,
+                    )
+                except Exception:
+                    await self._send_text(
+                        int_chat_id,
+                        html_chunk,
+                        reply_params if index == 0 else None,
+                        thread_kwargs=thread_kwargs,
+                    )
+            return"""
+
+# T: _start_legacy_stream tail — the tail chunk is sent as HTML (so a
+# <blockquote expandable> renders as a real collapsible quote), with a
+# plain-text fallback on BadRequest. The old code sent it with NO
+# parse_mode, so the tags arrived as literal text.
+_RUNTIME_R11_LEGACY_TAIL_ANCHOR = """        tail = chunks[-1][0]
+        sent = await self._call_with_retry(
+            app.bot.send_message,
+            chat_id=chat_id,
+            text=_strip_md_block(tail),
+            reply_parameters=reply_params,
+            **thread_kwargs,
+        )"""
+
+_RUNTIME_R11_LEGACY_TAIL_REPLACEMENT = """        tail = chunks[-1][0]
+        # PEGA round 11: send the tail as HTML so a <blockquote
+        # expandable> renders as a real collapsible quote; the old code
+        # sent it with NO parse_mode, so the tags arrived as literal
+        # text. Plain fallback on BadRequest (e.g. an unbalanced tag the
+        # converter could not save).
+        try:
+            sent = await self._call_with_retry(
+                app.bot.send_message,
+                chat_id=chat_id,
+                text=_markdown_to_telegram_html(tail),
+                parse_mode="HTML",
+                reply_parameters=reply_params,
+                **thread_kwargs,
+            )
+        except BadRequest:
+            sent = await self._call_with_retry(
+                app.bot.send_message,
+                chat_id=chat_id,
+                text=_strip_md_block(tail),
+                reply_parameters=reply_params,
+                **thread_kwargs,
+            )"""
+
+# F1/F2: _markdown_to_telegram_html — park <blockquote> tags before
+# escaping (escaping would turn them into visible "&lt;blockquote…&gt;")
+# and restore them as real HTML after formatting; the inner text still
+# goes through the normal bold/italic/link passes.
+_RUNTIME_R11_BQ_CONVERTER_ANCHOR = """    text = re.sub(r'^>\\s*(.*)$', r'\\1', text, flags=re.MULTILINE)
+
+    text = _escape_telegram_html(text)"""
+
+_RUNTIME_R11_BQ_CONVERTER_REPLACEMENT = """    text = re.sub(r'^>\\s*(.*)$', r'\\1', text, flags=re.MULTILINE)
+
+    # PEGA round 11: <blockquote> written by the model is real Telegram
+    # HTML, not literal text. Park the tags before escaping (escaping
+    # would turn them into visible "&lt;blockquote…&gt;") — the inner
+    # text still goes through the normal formatting passes below.
+    text = text.replace("<blockquote expandable>", "\\x00BQO\\x00")
+    text = text.replace("<blockquote>", "\\x00BQP\\x00")
+    text = text.replace("</blockquote>", "\\x00BQC\\x00")
+
+    text = _escape_telegram_html(text)"""
+
+_RUNTIME_R11_BQ_RESTORE_ANCHOR = """    text = text.replace('⟪B⟫', '<b>').replace('⟪/B⟫', '</b>')
+
+    return text"""
+
+_RUNTIME_R11_BQ_RESTORE_REPLACEMENT = """    text = text.replace('⟪B⟫', '<b>').replace('⟪/B⟫', '</b>')
+
+    # PEGA round 11: restore the parked blockquote tags as real HTML.
+    text = text.replace("\\x00BQO\\x00", "<blockquote expandable>")
+    text = text.replace("\\x00BQP\\x00", "<blockquote>")
+    text = text.replace("\\x00BQC\\x00", "</blockquote>")
+
+    return text"""
+
+# F2: _strip_md_block — strip blockquote tags in the plain-text fallback,
+# otherwise they leak as literal "<blockquote expandable>" text.
+_RUNTIME_R11_STRIP_MD_ANCHOR = """def _strip_md_block(text: str) -> str:
+    text = _replace_fenced_code(text, lambda code: code)
+    text = re.sub(r'^#{1,6}\\s+(.+)$', r'\\1', text, flags=re.MULTILINE)
+    text = re.sub(r'^>\\s*(.*)$', r'\\1', text, flags=re.MULTILINE)"""
+
+_RUNTIME_R11_STRIP_MD_REPLACEMENT = """def _strip_md_block(text: str) -> str:
+    text = _replace_fenced_code(text, lambda code: code)
+    text = re.sub(r'^#{1,6}\\s+(.+)$', r'\\1', text, flags=re.MULTILINE)
+    text = re.sub(r'^>\\s*(.*)$', r'\\1', text, flags=re.MULTILINE)
+    # PEGA round 11: strip blockquote tags in the plain-text fallback —
+    # otherwise they leak as literal "<blockquote expandable>" text.
+    text = re.sub(r"</?blockquote( expandable)?>", "", text)"""
+
+# F3: _split_telegram_markdown — never split inside a <blockquote>:
+# close it at the cut and reopen it in the next chunk, so every chunk
+# is balanced HTML (mirrors the existing fenced-code logic above it).
+_RUNTIME_R11_SPLIT_MD_ANCHOR = """        chunks.append(content[:pos])
+        content = content[pos:].lstrip()
+    return chunks"""
+
+_RUNTIME_R11_SPLIT_MD_REPLACEMENT = """        # PEGA round 11: never split inside an HTML tag, and never split
+        # inside a <blockquote> — close it at the cut and reopen it in
+        # the next chunk, so every chunk is balanced HTML. A tag that
+        # straddles the cut is invisible to find()/rfind() with end=pos
+        # (they only match substrings fully contained before pos), so
+        # the checks below never bound the search by pos — they search
+        # from the opening tag forward and compare the found start
+        # against pos instead. Three blockquote cases: (1) the cut is
+        # inside the opening tag; (2) the cut is inside the closing
+        # tag; (3) the cut is in the body with the tag open.
+        # Never split inside ANY tag: if the cut lands between a "<"
+        # and its ">", push it to just after the ">". (A bare "<" is
+        # escaped to &lt; before it reaches here, so a raw "<" is a tag
+        # start; the 30-char cap keeps a literal "<" from dragging the
+        # cut far away — "<blockquote expandable>" is 23 chars.)
+        _lt = content.rfind("<", 0, pos)
+        if _lt >= 0 and content.find(">", _lt, pos) < 0:
+            _gt = content.find(">", _lt)
+            if 0 < _gt - _lt <= 30:
+                pos = _gt + 1
+        _bq_start = content.rfind("<blockquote", 0, pos)
+        if _bq_start >= 0:
+            _bq_tag_end = content.find(">", _bq_start, pos)
+            _bq_closed = content.find("</blockquote>", _bq_start, pos)
+            if _bq_closed < 0:
+                # Case 1: the cut landed inside the opening tag itself
+                # (its ">" is at or beyond pos — pos can be the space
+                # inside "<blockquote expandable>"). Push the cut to
+                # just after the tag's ">".
+                if _bq_tag_end < 0:
+                    _bq_tag_end = content.find(">", _bq_start)
+                    if _bq_tag_end < 0:
+                        # No ">" anywhere after the tag start — a bare
+                        # "<blockquote" with no closing bracket. Malformed
+                        # input; fall through to the normal cut.
+                        pass
+                    else:
+                        pos = _bq_tag_end + 1
+                if _bq_tag_end >= 0:
+                    _bq_tag = (
+                        "<blockquote expandable>"
+                        if content[_bq_start:_bq_tag_end + 1].startswith("<blockquote expandable")
+                        else "<blockquote>"
+                    )
+                    # The reopened tag (+ newline) is re-added to the
+                    # remainder, so the cut must consume MORE than that
+                    # — otherwise the remainder is no shorter and the
+                    # loop rebuilds the identical content forever. Push
+                    # a too-early cut forward past the tag.
+                    if pos <= len(_bq_tag) + 1:
+                        pos = max(max_len, len(_bq_tag) + 2)
+                    # Case 2: the closing tag may straddle the
+                    # (possibly pushed) cut. Find the FIRST close after
+                    # the opening tag (unbounded — a bound search cannot
+                    # see a straddling tag). If it starts before pos it
+                    # must extend beyond pos (a complete close before
+                    # pos would already have made _bq_closed >= 0), so
+                    # extend the cut to just after it and take the
+                    # normal cut: the chunk is already balanced, and
+                    # closing/reopening here would slice the tag in half.
+                    _close_start = content.find("</blockquote", _bq_start)
+                    if _close_start >= 0 and _close_start < pos and _close_start + len("</blockquote>") > pos:
+                        pos = _close_start + len("</blockquote>")
+                    else:
+                        _bq_closed = content.find("</blockquote>", _bq_start, pos)
+                        if _bq_closed < 0:
+                            # Case 3: cut inside the body, tag still open.
+                            chunks.append(content[:pos] + "\\n</blockquote>")
+                            content = f"{_bq_tag}\\n{content[pos:].lstrip()}"
+                            continue
+
+        chunks.append(content[:pos])
+        content = content[pos:].lstrip()
+    return chunks"""
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -1510,16 +2282,16 @@ def main() -> int:
     results.append(_apply(rt, _RUNTIME_GATE_FAILCLOSED_ANCHOR, _RUNTIME_GATE_FAILCLOSED_REPLACEMENT, "pre-gate fail-closed for groups"))
     results.append(_apply(rt, _RUNTIME_GATE_TIMEOUT_ANCHOR, _RUNTIME_GATE_TIMEOUT_REPLACEMENT, "gate timeout 10s -> 25s"))
     results.append(_apply(rt, _RUNTIME_SANITIZER_ANCHOR, _RUNTIME_SANITIZER_REPLACEMENT, "Pega outbound sanitizer"))
-    results.append(_apply(rt, _RUNTIME_SEND_SANITIZE_ANCHOR, _RUNTIME_SEND_SANITIZE_REPLACEMENT, "send(): sanitize outbound text"))
+    results.append(_apply(rt, _RUNTIME_SEND_SANITIZE_ANCHOR, _RUNTIME_SEND_SANITIZE_REPLACEMENT, "send(): sanitize outbound text", also_applied=(_RUNTIME_R11_SEND_ROUTE_REPLACEMENT,)))
     # Round 8: streamed answers must be real Telegram replies (the stream
     # path never built ReplyParameters, so group answers had no quote).
     results.append(_apply(rt, _RUNTIME_STREAM_REPLY_HEAD_ANCHOR, _RUNTIME_STREAM_REPLY_HEAD_REPLACEMENT, "send_delta: build reply_params from trigger message"))
-    results.append(_apply(rt, _RUNTIME_LEGACY_STREAM_ANCHOR, _RUNTIME_LEGACY_STREAM_REPLACEMENT, "legacy stream start replies to trigger"))
-    results.append(_apply(rt, _RUNTIME_STREAM_INITIAL_ANCHOR, _RUNTIME_STREAM_INITIAL_REPLACEMENT, "stream initial send passes reply_params"))
+    results.append(_apply(rt, _RUNTIME_LEGACY_STREAM_ANCHOR, _RUNTIME_LEGACY_STREAM_REPLACEMENT, "legacy stream start replies to trigger", also_applied=(_RUNTIME_R11_LEGACY_TAIL_REPLACEMENT,)))
+    results.append(_apply(rt, _RUNTIME_STREAM_INITIAL_ANCHOR, _RUNTIME_STREAM_INITIAL_REPLACEMENT, "stream initial send passes reply_params", also_applied=(_RUNTIME_R11_STREAM_DELAY_REPLACEMENT,)))
     results.append(_apply(rt, _RUNTIME_STREAM_DRAFT_FALLBACK_ANCHOR, _RUNTIME_STREAM_DRAFT_FALLBACK_REPLACEMENT, "stream draft fallback passes reply_params"))
-    results.append(_apply(rt, _RUNTIME_STREAM_END_EXTRA_ANCHOR, _RUNTIME_STREAM_END_EXTRA_REPLACEMENT, "stream-end extra chunks pass reply_params"))
+    results.append(_apply(rt, _RUNTIME_STREAM_END_EXTRA_ANCHOR, _RUNTIME_STREAM_END_EXTRA_REPLACEMENT, "stream-end extra chunks pass reply_params", also_applied=(_RUNTIME_R11_STREAM_END_REPLACEMENT,)))
     results.append(_apply(rt, _RUNTIME_STREAM_RICH_ANCHOR, _RUNTIME_STREAM_RICH_REPLACEMENT, "stream rich persist accepts reply_params"))
-    results.append(_apply(rt, _RUNTIME_STREAM_RICH_PERSIST_ANCHOR, _RUNTIME_STREAM_RICH_PERSIST_REPLACEMENT, "stream-end rich persist passes reply_params"))
+    results.append(_apply(rt, _RUNTIME_STREAM_RICH_PERSIST_ANCHOR, _RUNTIME_STREAM_RICH_PERSIST_REPLACEMENT, "stream-end rich persist passes reply_params", also_applied=(_RUNTIME_R11_STREAM_END_REPLACEMENT,)))
     # Round 9: Telegram inline mode (Vega-style) — nanobot has no
     # InlineQueryHandler at all, so the channel gets one, "inline_query"
     # joins allowed_updates, and the handler answers via pega_ctl.
@@ -1536,6 +2308,26 @@ def main() -> int:
     results.append(_apply(rt, _RUNTIME_GUEST_ALLOWED_KEYBOARDS_ANCHOR, _RUNTIME_GUEST_ALLOWED_KEYBOARDS_REPLACEMENT, "allowed_updates + guest_message (keyboards)"))
     results.append(_apply(rt, _RUNTIME_GUEST_ALLOWED_NOKEYBOARDS_ANCHOR, _RUNTIME_GUEST_ALLOWED_NOKEYBOARDS_REPLACEMENT, "allowed_updates + guest_message (no keyboards)"))
     results.append(_apply(rt, _RUNTIME_GUEST_METHODS_ANCHOR, _RUNTIME_GUEST_METHODS_REPLACEMENT, "guest mode handlers (_on_guest_message + _pega_guest_result)"))
+    # Round 11: one reply per trigger. No Telegram message is created
+    # while a stream is running; intermediate stream segments (tool-call
+    # narration) are discarded; only the final segment creates exactly
+    # one message. send() drops progress events, holds message-tool
+    # texts (flushed only if the turn ends with no final message) and
+    # sends media with its text as caption. Narration/confirmation
+    # ("Gate allows", "Let me …", "has been sent") and empty tables are
+    # stripped channel-side; <blockquote expandable> survives the
+    # converter, the splitter and the legacy tail as real HTML.
+    results.append(_apply(rt, _RUNTIME_R11_HELPERS_ANCHOR, _RUNTIME_R11_HELPERS_REPLACEMENT, "pega round-11 helpers (narration/confirmation, empty tables, turn state)"))
+    results.append(_apply(rt, _RUNTIME_R11_SEND_HEAD_ANCHOR, _RUNTIME_R11_SEND_HEAD_REPLACEMENT, "send(): drop progress events"))
+    results.append(_apply(rt, _RUNTIME_R11_SEND_ROUTE_ANCHOR, _RUNTIME_R11_SEND_ROUTE_REPLACEMENT, "send(): hold message-tool texts, media caption only"))
+    results.append(_apply(rt, _RUNTIME_R11_MEDIA_CAPTION_ANCHOR, _RUNTIME_R11_MEDIA_CAPTION_REPLACEMENT, "send(): media carries text as caption"))
+    results.append(_apply(rt, _RUNTIME_R11_STREAM_DELAY_ANCHOR, _RUNTIME_R11_STREAM_DELAY_REPLACEMENT, "send_delta: no message while streaming"))
+    results.append(_apply(rt, _RUNTIME_R11_STREAM_END_ANCHOR, _RUNTIME_R11_STREAM_END_REPLACEMENT, "send_delta: discard intermediate segments, one final message"))
+    results.append(_apply(rt, _RUNTIME_R11_LEGACY_TAIL_ANCHOR, _RUNTIME_R11_LEGACY_TAIL_REPLACEMENT, "legacy stream tail sent as HTML"))
+    results.append(_apply(rt, _RUNTIME_R11_BQ_CONVERTER_ANCHOR, _RUNTIME_R11_BQ_CONVERTER_REPLACEMENT, "converter: park blockquote tags before escaping"))
+    results.append(_apply(rt, _RUNTIME_R11_BQ_RESTORE_ANCHOR, _RUNTIME_R11_BQ_RESTORE_REPLACEMENT, "converter: restore blockquote tags as HTML"))
+    results.append(_apply(rt, _RUNTIME_R11_STRIP_MD_ANCHOR, _RUNTIME_R11_STRIP_MD_REPLACEMENT, "plain fallback: strip blockquote tags"))
+    results.append(_apply(rt, _RUNTIME_R11_SPLIT_MD_ANCHOR, _RUNTIME_R11_SPLIT_MD_REPLACEMENT, "splitter: never split inside a blockquote"))
 
     # 3. Command registration + help + status.
     bi = base / "command" / "builtin.py"
