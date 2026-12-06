@@ -4,7 +4,7 @@ FROM python:3.13-slim
 
 # Cache-bust: change this on every fix round so VibeNest rebuilds the
 # image from the current repo instead of reusing a stale cached image.
-ARG PEGA_BUILD=round10-20261205
+ARG PEGA_BUILD=round11-20261206
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
